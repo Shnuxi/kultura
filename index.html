@@ -425,7 +425,7 @@ function lsg(k){try{return localStorage.getItem(k);}catch(e){return null;}}
 function lss(k,v){try{localStorage.setItem(k,v);}catch(e){}}
 function hstr(s){var h=5381,i;for(i=0;i<s.length;i++){h=((h<<5)+h+s.charCodeAt(i))|0;}return (h>>>0).toString(36);}
 function appKey(){return lsg(SB_AKEY)||'';}
-function askAppKey(){var k=prompt('Введите секретный код доступа к базе (выдаётся в чате с Алисой):','');k=(k||'').trim();if(k.length>8){lss(SB_AKEY,k);return k;}return '';}
+function askAppKey(){var k=prompt('Введите секретный код доступа к базе (выдаётся в чате с администратором):','');k=(k||'').trim();if(k.length>8){lss(SB_AKEY,k);return k;}return '';}
 function syncBadge(txt){var el=document.getElementById('sync-badge');if(!el)return;if(txt){el.textContent=txt;el.hidden=false;}else{el.hidden=true;}}
 function snapOf(){var o={},i,j;for(i=0;i<SB_TABLES.length;i++){var t=SB_TABLES[i];o[t]={};if(t==='settings'){o[t].main=hstr(JSON.stringify(state.settings||{}));continue;}var arr=state[t]||[];for(j=0;j<arr.length;j++){var r=arr[j];if(r&&r.id)o[t][String(r.id)]=hstr(JSON.stringify(r));}}return o;}
 function deltaOf(cur,prev){var d={},i,t;for(i=0;i<SB_TABLES.length;i++){t=SB_TABLES[i];d[t]={up:[],del:[]};var c=cur[t]||{},p=(prev&&prev[t])||{},id;for(id in c){if(!(id in p)||p[id]!==c[id])d[t].up.push(id);}for(id in p){if(!(id in c))d[t].del.push(id);}}return d;}
@@ -474,7 +474,7 @@ function syncRun(reason){
     syncBusy=false;syncBadge('синхронизировано');
     if(syncPending){syncPending=false;queueSync();}
   }).catch(function(e){
-    syncBusy=false;syncBadge('офлайн');
+    syncBusy=false;if(String(e).indexOf('401')>=0){lss(SB_AKEY,'');syncBadge('код не подошёл');}else{syncBadge('офлайн');}
     if(syncPending){syncPending=false;queueSync();}
     setTimeout(function(){if(!syncBusy)syncRun('retry');},60000);
   });
