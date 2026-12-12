@@ -1,0 +1,577 @@
+# -*- coding: utf-8 -*-
+"""Telegram-бот онлайн-записи «Культура by Alexandrova».
+
+Работает с той же базой Supabase, что и панель (те же таблицы и замок).
+Хостинг: Render (Free, Web Service). Внутри — long polling + health-check на $PORT.
+
+Переменные окружения:
+  BOT_TOKEN      — токен от BotFather
+  KULTURA_KEY    — секретный код замка базы (тот же, что вводится в панели)
+  ADMIN_CHAT_ID  — (опционально) chat id администратора для уведомлений; узнать: /id
+"""
+import asyncio
+import base64
+import logging
+import os
+import random
+import time
+
+import aiohttp
+from aiohttp import web
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton,
+                           InlineKeyboardMarkup, Message)
+
+import booking_core as bc
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+log = logging.getLogger('kultura')
+
+BOT_TOKEN = os.environ.get('BOT_TOKEN', '')
+KULTURA_KEY = os.environ.get('KULTURA_KEY', '')
+ADMIN_CHAT_ID = int(os.environ.get('ADMIN_CHAT_ID') or 0)
+
+SB_URL = 'https://seoysybwquzquszafemm.supabase.co'
+SB_KEY = 'sb_publishable_udJ3Xv0qWUWi0p02E_OGiQ_ImVSq6aP'
+
+STATE = {'clients': [], 'services': [], 'appointments': [], 'settings': {}}
+PENDING = {}  # user_id -> {'name','phone','serviceId','date','time'}
+HTTP = None
+bot = None
+dp = Dispatcher(storage=MemoryStorage())
+
+
+# ---------------- Supabase ----------------
+def sb_headers():
+    return {
+        'apikey': SB_KEY,
+        'Authorization': 'Bearer ' + SB_KEY,
+        'Content-Type': 'application/json',
+        'x-kultura-key': KULTURA_KEY,
+    }
+
+
+async def sb_get(table):
+    async with HTTP.get('%s/rest/v1/%s?select=id,data' % (SB_URL, table), headers=sb_headers()) as r:
+        if r.status != 200:
+            raise RuntimeError('GET %s -> %s' % (table, r.status))
+        rows = await r.json()
+        return [row.get('data') for row in rows]
+
+
+async def sb_upsert(table, rows):
+    hdr = sb_headers()
+    hdr['Prefer'] = 'resolution=merge-duplicates,return=minimal'
+    async with HTTP.post('%s/rest/v1/%s?on_conflict=id' % (SB_URL, table), headers=hdr, json=rows) as r:
+        if r.status not in (200, 201, 204):
+            raise RuntimeError('POST %s -> %s %s' % (table, r.status, (await r.text())[:200]))
+
+
+async def sb_upsert_one(table, record):
+    await sb_upsert(table, [{'id': record['id'], 'data': record}])
+
+
+def b36(n):
+    d = '0123456789abcdefghijklmnopqrstuvwxyz'
+    s = ''
+    while n:
+        s = d[n % 36] + s
+        n //= 36
+    return s or '0'
+
+
+def uid():
+    return b36(int(time.time() * 1000)) + ''.join(random.choice('0123456789abcdefghijklmnopqrstuvwxyz') for _ in range(5))
+
+
+async def refresh():
+    STATE['clients'] = await sb_get('clients')
+    STATE['services'] = await sb_get('services')
+    STATE['appointments'] = await sb_get('appointments')
+    st = await sb_get('settings')
+    STATE['settings'] = st[0] if st else {}
+
+
+# ---------------- вспомогательное ----------------
+def find_client_by_tg(tg):
+    return next((c for c in STATE['clients'] if c.get('tg') == tg), None)
+
+
+def find_client(cid):
+    return next((c for c in STATE['clients'] if c.get('id') == cid), None)
+
+
+def find_service(sid):
+    return next((s for s in STATE['services'] if s.get('id') == sid), None)
+
+
+def cat_of(s):
+    return s.get('cat') or ''
+
+
+def cats_present():
+    seen = []
+    for s in STATE['services']:
+        c = cat_of(s)
+        if c not in seen:
+            seen.append(c)
+    order = [c for c in ['brows', 'lashes', 'men', ''] if c in seen]
+    rest = [c for c in seen if c not in order]
+    return order + rest
+
+
+def cat_code(c):
+    return c if c else 'R'
+
+
+def cat_by_code(code):
+    return '' if code == 'R' else code
+
+
+def svc_price_of(s):
+    return s.get('dur') or 30
+
+
+async def send_admin(text):
+    if ADMIN_CHAT_ID:
+        try:
+            await bot.send_message(ADMIN_CHAT_ID, text)
+        except Exception as e:
+            log.warning('не удалось отправить уведомление админу: %s', e)
+
+
+def photo_bytes(data_url):
+    try:
+        if data_url and ',' in data_url:
+            return base64.b64decode(data_url.split(',', 1)[1])
+    except Exception:
+        pass
+    return None
+
+
+def kb(rows):
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def main_menu():
+    return kb([
+        [InlineKeyboardButton(text='Записаться', callback_data='book')],
+        [InlineKeyboardButton(text='Мои записи', callback_data='mine')],
+    ])
+
+
+async def show_cats(chat):
+    cats = cats_present()
+    rows = []
+    if len(cats) > 1:
+        for c in cats:
+            rows.append([InlineKeyboardButton(text=bc.CAT_LABELS.get(c, c) or 'Разное', callback_data='cat:' + cat_code(c))])
+    else:
+        await show_services(chat, cats[0] if cats else '')
+        return
+    rows.append([InlineKeyboardButton(text='В главное меню', callback_data='home')])
+    await bot.send_message(chat, 'Выбери раздел:', reply_markup=kb(rows))
+
+
+async def show_services(chat, cat):
+    items = [s for s in STATE['services'] if cat_of(s) == cat]
+    items.sort(key=lambda s: (s.get('sub') or '', s.get('name') or ''))
+    rows = []
+    for s in items:
+        rows.append([InlineKeyboardButton(
+            text='%s · %s' % (s.get('name') or 'Без названия', bc.fmt_price(s)),
+            callback_data='svc:%s' % s['id'])])
+    if not rows:
+        rows.append([InlineKeyboardButton(text='(услуг пока нет)', callback_data='home')])
+    rows.append([InlineKeyboardButton(text='В главное меню', callback_data='home')])
+    await bot.send_message(chat, 'Выбери услугу:', reply_markup=kb(rows))
+
+
+async def show_days(chat):
+    st = STATE['settings']
+    days = bc.working_days(st, 14)
+    rows = []
+    for i in range(0, len(days), 3):
+        rows.append([InlineKeyboardButton(text=bc.fmt_day(ds), callback_data='day:' + ds) for ds in days[i:i + 3]])
+    if not rows:
+        await bot.send_message(chat, 'На ближайшие две недели свободных рабочих дней нет.')
+        return
+    rows.append([InlineKeyboardButton(text='Назад к услугам', callback_data='backcat'),
+                 InlineKeyboardButton(text='Отмена', callback_data='home')])
+    await bot.send_message(chat, 'Выбери день:', reply_markup=kb(rows))
+
+
+async def show_slots(chat, ds):
+    await refresh()
+    p = PENDING.get(chat, {})
+    svc = find_service(p.get('serviceId'))
+    if not svc:
+        await show_cats(chat)
+        return
+    dur = int(svc.get('dur') or 30)
+    st = STATE['settings']
+    slots = bc.slots_for_day(st, ds, STATE['appointments'], dur)
+    if ds == bc.now_ds():
+        nm = bc.now_min()
+        slots = [(t, q) for (t, q) in slots if bc.to_min(t) >= nm]
+    if not slots:
+        await bot.send_message(chat, 'На %s всё занято. Выбери другой день.' % bc.fmt_day(ds))
+        await show_days(chat)
+        return
+    rows = []
+    for i in range(0, len(slots), 4):
+        rows.append([InlineKeyboardButton(
+            text=t if not q else '%s · -%d%%' % (t, q),
+            callback_data='time:%s:%s' % (ds, t)) for (t, q) in slots[i:i + 4]])
+    rows.append([InlineKeyboardButton(text='Другой день', callback_data='backday'),
+                 InlineKeyboardButton(text='Отмена', callback_data='home')])
+    await bot.send_message(chat, '%s — свободное время:' % bc.fmt_day(ds), reply_markup=kb(rows))
+
+
+async def show_summary(chat):
+    p = PENDING.get(chat, {})
+    svc = find_service(p.get('serviceId'))
+    if not svc:
+        await show_cats(chat)
+        return
+    t = p['time']
+    pct = bc.quiet_pct(STATE['settings'], bc.to_min(t))
+    base = int(svc.get('price') or 0)
+    price = bc.price_with_quiet(base, pct)
+    lines = ['Услуга: <b>%s</b>' % (svc.get('name') or ''),
+             'Длительность: %d мин' % (svc.get('dur') or 30),
+             'Дата: <b>%s, %s</b>' % (bc.fmt_day(p['date']), t),
+             'Цена: %s' % bc.fmt_money(price)]
+    if pct:
+        lines[-1] += ' (тихие часы, −%d%%)' % pct
+    cl = find_client_by_tg(chat)
+    lines.append('Имя: %s' % (cl.get('name') if cl else p.get('name', '')))
+    lines.append('Телефон: %s' % (cl.get('phone') if cl else p.get('phone', '')))
+    rows = [
+        [InlineKeyboardButton(text='Записаться', callback_data='go')],
+        [InlineKeyboardButton(text='Отмена', callback_data='home')],
+    ]
+    await bot.send_message(chat, '\n'.join(lines), reply_markup=kb(rows))
+
+
+async def do_create(chat):
+    p = PENDING.get(chat)
+    if not p:
+        await show_cats(chat)
+        return
+    await refresh()
+    svc = find_service(p['serviceId'])
+    if not svc:
+        PENDING.pop(chat, None)
+        await bot.send_message(chat, 'Услуга не найдена. Начнём заново:', reply_markup=main_menu())
+        return
+    t_min = bc.to_min(p['time'])
+    dur = int(svc.get('dur') or 30)
+    if not bc.slot_free(STATE['settings'], p['date'], t_min, dur, STATE['appointments']):
+        await bot.send_message(chat, 'Увы, это время только что заняли. Выбери другое:')
+        await show_slots(chat, p['date'])
+        return
+    pct = bc.quiet_pct(STATE['settings'], t_min)
+    price = bc.price_with_quiet(int(svc.get('price') or 0), pct)
+    cl = find_client_by_tg(chat)
+    if cl is None:
+        cl = {'id': uid(), 'name': p.get('name', ''), 'phone': p.get('phone', ''), 'note': '', 'tg': chat}
+        await sb_upsert_one('clients', cl)
+        STATE['clients'].append(cl)
+    appt = {
+        'id': uid(), 'date': p['date'], 'start': p['time'], 'dur': dur,
+        'serviceId': svc['id'], 'price': price, 'status': 'new', 'note': '',
+        'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0,
+        'source': 'bot', 'tg': chat, 'remind2h': False,
+    }
+    await sb_upsert_one('appointments', appt)
+    STATE['appointments'].append(appt)
+    PENDING.pop(chat, None)
+    msg = ('Готово! Ты записан(а):\n\n'
+           '%s\n%s, %s\n%s\n\n'
+           'Статус: новая. Подтверди, пожалуйста, что время тебе подходит:'
+           % (svc.get('name') or '', bc.fmt_day(appt['date']), appt['start'], bc.fmt_money(price)))
+    await bot.send_message(chat, msg, reply_markup=kb([
+        [InlineKeyboardButton(text='Подтверждаю', callback_data='ok:' + appt['id'])],
+        [InlineKeyboardButton(text='Не смогу', callback_data='no:' + appt['id'])],
+    ]))
+    await send_admin('Новая запись (бот): %s, %s — %s, %s %s, %s'
+                     % (cl.get('name') or '?', cl.get('phone') or '?', svc.get('name') or '?',
+                        bc.fmt_day(appt['date']), appt['start'], bc.fmt_money(price)))
+
+
+async def set_status(c, appt_id, status, word):
+    appt = next((a for a in STATE['appointments'] if a.get('id') == appt_id), None)
+    if not appt or appt.get('tg') != c.from_user.id:
+        await c.answer('Запись не найдена', show_alert=True)
+        return
+    appt['status'] = status
+    await sb_upsert_one('appointments', appt)
+    svc = find_service(appt.get('serviceId'))
+    await c.message.edit_reply_markup(reply_markup=None)
+    await c.message.answer('Запись %s.' % word)
+    if status == 'canceled':
+        await send_admin('Клиент отменил запись: %s, %s %s'
+                         % (appt.get('date'), appt.get('start'), (svc or {}).get('name') or ''))
+
+
+# ---------------- FSM ----------------
+class Book(StatesGroup):
+    name = State()
+    phone = State()
+
+
+@dp.message(CommandStart())
+async def cmd_start(m: Message, state: FSMContext):
+    await state.clear()
+    PENDING.pop(m.chat.id, None)
+    await m.answer('Привет! Это запись в «КУЛЬТУРА by Alexandrova».\n'
+                   'Выбери услугу, день и время — подтверждение в один тап.',
+                   reply_markup=main_menu())
+
+
+@dp.message(Command('id'))
+async def cmd_id(m: Message):
+    await m.answer('Твой chat id (для уведомлений администратору):\n<code>%s</code>' % m.chat.id)
+
+
+@dp.callback_query(F.data == 'home')
+async def cb_home(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.clear()
+    PENDING.pop(c.from_user.id, None)
+    await c.message.answer('Главное меню:', reply_markup=main_menu())
+
+
+@dp.callback_query(F.data == 'book')
+async def cb_book(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.clear()
+    PENDING.pop(c.from_user.id, None)
+    cl = find_client_by_tg(c.from_user.id)
+    if cl is not None and cl.get('bl'):
+        await c.message.answer('Онлайн-запись для тебя закрыта. Напиши администратору — всё решим.')
+        return
+    if cl is None:
+        await state.set_state(Book.name)
+        await c.message.answer('Как тебя зовут?')
+        return
+    await show_cats(c.message.chat.id)
+
+
+@dp.message(Book.name)
+async def h_name(m: Message, state: FSMContext):
+    name = (m.text or '').strip()[:60]
+    if not name:
+        await m.answer('Напиши имя текстом 🙂')
+        return
+    PENDING[m.chat.id] = {'name': name}
+    await state.set_state(Book.phone)
+    await m.answer('Приятно познакомиться, %s! Твой телефон для связи (в любом формате):' % name)
+
+
+@dp.message(Book.phone)
+async def h_phone(m: Message, state: FSMContext):
+    ph = bc.norm_phone(m.text or '')
+    if not ph:
+        await m.answer('Не похоже на телефон. Попробуй ещё раз, например: 8 985 011-93-96')
+        return
+    PENDING.setdefault(m.chat.id, {})['phone'] = ph
+    await state.clear()
+    await m.answer('Спасибо! Теперь выбери услугу.')
+    await show_cats(m.chat.id)
+
+
+@dp.callback_query(F.data.startswith('cat:'))
+async def cb_cat(c: CallbackQuery):
+    await c.answer()
+    await show_services(c.message.chat.id, cat_by_code(c.data.split(':', 1)[1]))
+
+
+@dp.callback_query(F.data == 'backcat')
+async def cb_backcat(c: CallbackQuery):
+    await c.answer()
+    PENDING.get(c.from_user.id, {}).pop('serviceId', None)
+    await show_cats(c.message.chat.id)
+
+
+@dp.callback_query(F.data == 'backday')
+async def cb_backday(c: CallbackQuery):
+    await c.answer()
+    PENDING.get(c.from_user.id, {}).pop('date', None)
+    await show_days(c.message.chat.id)
+
+
+@dp.callback_query(F.data.startswith('svc:'))
+async def cb_svc(c: CallbackQuery):
+    await c.answer()
+    sid = c.data.split(':', 1)[1]
+    svc = find_service(sid)
+    if not svc:
+        await c.message.answer('Услуга не найдена.')
+        return
+    PENDING.setdefault(c.from_user.id, {})['serviceId'] = sid
+    cap = '%s · %s · %d мин' % (svc.get('name') or '', bc.fmt_price(svc), svc.get('dur') or 30)
+    img = photo_bytes(svc.get('photo'))
+    if img:
+        await c.message.answer_photo(photo=BufferedInputFile(img, filename='svc.jpg'), caption=cap)
+    else:
+        await c.message.answer(cap)
+    await show_days(c.message.chat.id)
+
+
+@dp.callback_query(F.data.startswith('day:'))
+async def cb_day(c: CallbackQuery):
+    await c.answer()
+    ds = c.data.split(':', 1)[1]
+    PENDING.setdefault(c.from_user.id, {})['date'] = ds
+    await show_slots(c.message.chat.id, ds)
+
+
+@dp.callback_query(F.data.startswith('time:'))
+async def cb_time(c: CallbackQuery):
+    await c.answer()
+    _, ds, tt = c.data.split(':', 2)
+    PENDING.setdefault(c.from_user.id, {}).update({'date': ds, 'time': tt})
+    await show_summary(c.message.chat.id)
+
+
+@dp.callback_query(F.data == 'go')
+async def cb_go(c: CallbackQuery):
+    await c.answer()
+    await do_create(c.from_user.id)
+
+
+@dp.callback_query(F.data.startswith('ok:'))
+async def cb_ok(c: CallbackQuery):
+    await c.answer()
+    await set_status(c, c.data.split(':', 1)[1], 'confirmed', 'подтверждена')
+
+
+@dp.callback_query(F.data.startswith('no:'))
+async def cb_no(c: CallbackQuery):
+    await c.answer()
+    await set_status(c, c.data.split(':', 1)[1], 'canceled', 'отменена')
+
+
+@dp.callback_query(F.data == 'mine')
+async def cb_mine(c: CallbackQuery):
+    await c.answer()
+    chat = c.from_user.id
+    await refresh()
+    cl = find_client_by_tg(chat)
+    rows_appts = [] if not cl else [a for a in STATE['appointments']
+                                    if a.get('clientId') == cl['id'] and a.get('date') >= bc.now_ds()
+                                    and a.get('status') in ('new', 'confirmed')]
+    if not rows_appts:
+        await c.message.answer('У тебя пока нет предстоящих записей.', reply_markup=main_menu())
+        return
+    rows_appts.sort(key=lambda a: (a['date'], a['start']))
+    lines = []
+    kbrows = []
+    for a in rows_appts:
+        svc = find_service(a.get('serviceId'))
+        lines.append('%s, %s — %s (%s)' % (bc.fmt_day(a['date']), a['start'],
+                                           (svc or {}).get('name') or '?', bc.STATUS_LABELS.get(a.get('status'), '')))
+        kbrows.append([InlineKeyboardButton(text='Отменить %s %s' % (bc.fmt_day(a['date']), a['start']),
+                                            callback_data='rc:' + a['id'])])
+    await c.message.answer('Твои записи:\n\n' + '\n'.join(lines), reply_markup=kb(kbrows))
+
+
+@dp.callback_query(F.data.startswith('rc:'))
+async def cb_rc(c: CallbackQuery):
+    await c.answer()
+    aid = c.data.split(':', 1)[1]
+    appt = next((a for a in STATE['appointments'] if a.get('id') == aid), None)
+    if not appt or appt.get('tg') != c.from_user.id:
+        await c.message.answer('Запись не найдена.')
+        return
+    await c.message.answer('Точно отменяем %s, %s?' % (bc.fmt_day(appt['date']), appt['start']),
+                           reply_markup=kb([
+                               [InlineKeyboardButton(text='Да, отменить', callback_data='rc2:' + aid)],
+                               [InlineKeyboardButton(text='Оставить', callback_data='mine')],
+                           ]))
+
+
+@dp.callback_query(F.data.startswith('rc2:'))
+async def cb_rc2(c: CallbackQuery):
+    await c.answer()
+    aid = c.data.split(':', 1)[1]
+    appt = next((a for a in STATE['appointments'] if a.get('id') == aid), None)
+    if not appt or appt.get('tg') != c.from_user.id:
+        await c.message.answer('Запись не найдена.')
+        return
+    appt['status'] = 'canceled'
+    await sb_upsert_one('appointments', appt)
+    await c.message.answer('Запись отменена. Когда будешь готов(а) — запишись заново 🙂',
+                           reply_markup=main_menu())
+    await send_admin('Клиент отменил запись: %s, %s' % (appt.get('date'), appt.get('start')))
+
+
+# ---------------- напоминания ----------------
+async def reminders_loop():
+    while True:
+        try:
+            await refresh()
+            now = datetime.now(bc.MOSCOW)
+            today = now.strftime('%Y-%m-%d')
+            for a in STATE['appointments']:
+                if a.get('remind2h') or a.get('date') != today:
+                    continue
+                if a.get('status') not in ('new', 'confirmed') or not a.get('tg'):
+                    continue
+                dt = datetime.strptime('%s %s' % (a['date'], a['start']), '%Y-%m-%d %H:%M').replace(tzinfo=bc.MOSCOW)
+                mins_left = (dt - now).total_seconds() / 60.0
+                if 0 <= mins_left <= 120:
+                    svc = find_service(a.get('serviceId'))
+                    try:
+                        await bot.send_message(a['tg'], 'Напоминаю: сегодня в %s — %s. До встречи!'
+                                               % (a['start'], (svc or {}).get('name') or 'запись'))
+                        a['remind2h'] = True
+                        await sb_upsert_one('appointments', a)
+                    except Exception as e:
+                        log.warning('напоминание не доставлено: %s', e)
+        except Exception as e:
+            log.warning('reminders: %s', e)
+        await asyncio.sleep(300)
+
+
+# ---------------- health-check ----------------
+async def health(request):
+    return web.Response(text='ok')
+
+
+async def start_http():
+    port = int(os.environ.get('PORT') or 8000)
+    app = web.Application()
+    app.router.add_get('/', health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, '0.0.0.0', port)
+    await site.start()
+    log.info('health-check на порту %d', port)
+
+
+# ---------------- запуск ----------------
+async def main():
+    global HTTP, bot
+    if not BOT_TOKEN or not KULTURA_KEY:
+        log.error('Нет BOT_TOKEN или KULTURA_KEY — задай их в переменных окружения.')
+        return
+    HTTP = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60))
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode='HTML'))
+    await refresh()
+    await start_http()
+    asyncio.create_task(reminders_loop())
+    log.info('бот запущен: @%s', (await bot.get_me()).username)
+    await dp.start_polling(bot)
+
+
+if __name__ == '__main__':
+    asyncio.run(main())
