@@ -226,6 +226,7 @@ async def send_support(text):
             log.warning('не удалось отправить уведомление в поддержку: %s', e)
 
 
+SUPPORT_LAST = {}  # кто последним задал вопрос в поддержку: chat_id клиента
 LAST_ALERTS = {}
 ALERT_COOLDOWN = 600  # одинаковый сбой — не чаще раза в 10 минут
 
@@ -828,6 +829,8 @@ async def h_tech(m: Message, state: FSMContext):
         await m.answer('Напишите, пожалуйста, текстом одним сообщением.', reply_markup=ReplyKeyboardRemove())
         return
     cl = find_client_by_tg(m.chat.id)
+    SUPPORT_LAST['client'] = m.chat.id
+    SUPPORT_LAST['time'] = time.time()
     uname = ('@%s' % m.from_user.username) if m.from_user.username else 'без username'
     body = ('🛟 Вопрос от клиента\nИмя: %s\nТелефон: %s\nTelegram: %s (id %s)\n\n%s'
             % ((cl or {}).get('name') or m.from_user.full_name, (cl or {}).get('phone') or '—',
@@ -1215,7 +1218,7 @@ async def invites_loop():
 
 @dp.message(Command('diag'))
 async def cmd_diag(m: Message):
-    if m.from_user.id != ADMIN_CHAT_ID:
+    if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
         return
     await m.answer('🧪 Запускаю самодиагностику...')
     lines = ['🧪 Самодиагностика бота']
@@ -1469,6 +1472,23 @@ async def start_http():
 
 
 # ---------------- запуск ----------------
+@dp.message(F.chat.id == SUPPORT_CHAT_ID)
+async def h_support_reply(m: Message):
+    """Ответ поддержки: обычное сообщение из чата поддержки пересылаем клиенту."""
+    text = (m.text or '').strip()
+    if not text:
+        await m.answer('🛟 Переслать клиенту можно только текстом.')
+        return
+    if text.startswith('/'):
+        return
+    cid = SUPPORT_LAST.get('client')
+    if not cid:
+        await m.answer('🛟 Активных запросов сейчас нет — сообщение не переслано.')
+        return
+    await bot.send_message(cid, '🛟 Ответ поддержки:\n%s' % text, parse_mode=None)
+    await m.answer('✅ Ответ отправлен клиенту.')
+
+
 async def main():
     global HTTP, bot, TASKS
     if not BOT_TOKEN or not KULTURA_KEY:
@@ -1496,8 +1516,11 @@ async def main():
             sup_note = 'настроена'
         else:
             sup_note = 'НЕ настроена (запросы пойдут сюда)'
-        await send_admin('🟢 Бот запущен · @%s · v16\nПоддержка: %s · Дозор записей: активен'
-                         % (uname, sup_note))
+        start_msg = ('🟢 Бот запущен · @%s · v17\nПоддержка: %s · Дозор записей: активен'
+                     % (uname, sup_note))
+        await send_admin(start_msg)
+        if SUPPORT_CHAT_ID and SUPPORT_CHAT_ID != ADMIN_CHAT_ID:
+            await send_support(start_msg)
     except Exception as e:
         log.warning('стартовое уведомление не отправлено: %s', e)
     await dp.start_polling(bot)
