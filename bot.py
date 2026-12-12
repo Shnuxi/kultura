@@ -16,7 +16,7 @@ import os
 import random
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import aiohttp
 from aiohttp import web
@@ -49,6 +49,8 @@ PENDING = {}  # user_id -> {'name','phone','serviceId','date','time'}
 HTTP = None
 bot = None
 dp = Dispatcher(storage=MemoryStorage())
+LAST_REFRESH = 0  # время последнего успешного refresh()
+TASKS = {}  # фоновые задачи: reminders / invites / watch
 
 
 # ---------------- Supabase ----------------
@@ -96,11 +98,16 @@ def uid():
 
 async def refresh():
     try:
-        STATE['clients'] = await sb_get('clients')
-        STATE['services'] = await sb_get('services')
-        STATE['appointments'] = await sb_get('appointments')
+        cl = await sb_get('clients')
+        sv = await sb_get('services')
+        ap = await sb_get('appointments')
         st = await sb_get('settings')
+        STATE['clients'] = cl
+        STATE['services'] = sv
+        STATE['appointments'] = ap
         STATE['settings'] = st[0] if st else {}
+        global LAST_REFRESH
+        LAST_REFRESH = time.time()
     except Exception as e:
         log.warning('refresh не удался — работаем на старых данных: %s', e)
         await notify_fail('refresh', e)
@@ -489,11 +496,14 @@ async def do_create(chat):
         [InlineKeyboardButton(text='✅ Подтверждаю', callback_data='ok:' + appt['id'])],
         [InlineKeyboardButton(text='🚫 Не смогу', callback_data='no:' + appt['id'])],
     ]))
+    extra = ''
+    if bday_pct:
+        extra += ' · 🎂 скидка ДР'
+    if promo:
+        extra += ' · 🎟 промокод %s' % promo
     await send_admin('Новая запись (бот): %s, %s — %s, %s %s, %s%s'
                      % (cl.get('name') or '?', cl.get('phone') or '?', svc.get('name') or '?',
-                        bc.fmt_day(appt['date']), appt['start'], bc.fmt_money(price),
-                        ' · 🎂 скидка ДР' if bday_pct else '',
-                        ' · 🎟 промокод %s' % promo if promo else ''))
+                        bc.fmt_day(appt['date']), appt['start'], bc.fmt_money(price), extra))
 
 
 async def set_status(c, appt_id, status, word):
@@ -803,8 +813,9 @@ async def h_promo(m: Message, state: FSMContext):
 
 
 @dp.callback_query(F.data == 'tech')
-async def cb_tech(c: CallbackQuery):
+async def cb_tech(c: CallbackQuery, state: FSMContext):
     await c.answer()
+    await state.set_state(Book.tech)
     await c.message.answer('🛟 Опишите, что случилось — одним сообщением.\nПоддержка ответит вам здесь.',
                            reply_markup=ReplyKeyboardRemove())
 
@@ -830,7 +841,7 @@ async def h_tech(m: Message, state: FSMContext):
             await send_admin(body + '\n(дубль: поддержка недоступна)')
     else:
         await send_admin(body + '\n(поддержка не настроена — запрос пойдёт админу)')
-    await m.answer('🛟 Передал ваш вопрос. Ответим здесь.', reply_markup=main_menu())
+    await m.answer('🛟 Запрос отправлен. Поддержка свяжется с Вами в ближайшее время.', reply_markup=main_menu())
 
 
 @dp.callback_query(F.data.startswith('cat:'))
@@ -1202,6 +1213,72 @@ async def invites_loop():
         await asyncio.sleep(1800)
 
 
+@dp.message(Command('diag'))
+async def cmd_diag(m: Message):
+    if m.from_user.id != ADMIN_CHAT_ID:
+        return
+    await m.answer('🧪 Запускаю самодиагностику...')
+    lines = ['🧪 Самодиагностика бота']
+    ok_all = True
+    db_ok = True
+    counts = {}
+    t0 = time.time()
+    try:
+        for table in ('clients', 'services', 'appointments', 'settings'):
+            counts[table] = len(await sb_get(table))
+        lines.append('1️⃣ База данных: ✅ связь есть (%.1f с)' % (time.time() - t0))
+        lines.append('   клиенты: %d · услуги: %d · записи: %d · настройки: %d'
+                     % (counts['clients'], counts['services'], counts['appointments'], counts['settings']))
+    except Exception as e:
+        db_ok = False
+        ok_all = False
+        lines.append('1️⃣ База данных: ❌ %s: %s' % (type(e).__name__, str(e)[:120]))
+    if db_ok and LAST_REFRESH:
+        lines.append('2️⃣ Синхронизация: ✅ данные получены %d сек. назад (кэш обновляется автоматически)'
+                     % int(time.time() - LAST_REFRESH))
+    elif db_ok:
+        ok_all = False
+        lines.append('2️⃣ Синхронизация: ❌ успешный refresh ещё не зафиксирован')
+    else:
+        lines.append('2️⃣ Синхронизация: ⚠️ база недоступна — бот работает на старых данных')
+    parts = []
+    for key, name in (('reminders', 'напоминания'), ('invites', 'возвращение клиентов'), ('watch', 'дозор записей')):
+        t = TASKS.get(key)
+        if t is None:
+            parts.append('⚠️ %s: не запущена' % name)
+            ok_all = False
+        elif t.done():
+            err = None if t.cancelled() else t.exception()
+            parts.append('❌ %s: остановлена (%s)' % (name, type(err).__name__ if err else 'отменена'))
+            ok_all = False
+        else:
+            parts.append('✅ %s' % name)
+    lines.append('3️⃣ Фоновые задачи: ' + ' · '.join(parts))
+    if not SUPPORT_CHAT_ID:
+        ok_all = False
+        lines.append('4️⃣ Поддержка: ❌ не настроена (запросы пойдут админу)')
+    elif SUPPORT_CHAT_ID == ADMIN_CHAT_ID:
+        lines.append('4️⃣ Поддержка: ⚠️ совпадает с админом (id %s) — проверь SUPPORT_CHAT_ID' % SUPPORT_CHAT_ID)
+    else:
+        try:
+            await bot.send_message(SUPPORT_CHAT_ID,
+                                   '🧪 Проверка доставки — тест самодиагностики. Если видите это, канал работает.')
+            lines.append('4️⃣ Поддержка: ✅ настроена (id %s), тест доставки отправлен — проверьте, что сообщение пришло'
+                         % SUPPORT_CHAT_ID)
+        except Exception as e:
+            ok_all = False
+            lines.append('4️⃣ Поддержка: ❌ доставка не удалась: %s: %s' % (type(e).__name__, str(e)[:120]))
+    lines.append('5️⃣ Админ: id %s (отчёт продублирован в поддержку)' % ADMIN_CHAT_ID)
+    now_msk = datetime.now(timezone(timedelta(hours=3)))
+    lines.append('🕐 Время бота: %s МСК' % now_msk.strftime('%H:%M:%S, %d.%m.%Y'))
+    lines.append('')
+    lines.append('✅ Всё работает.' if ok_all else '❌ Есть проблемы — смотри строки с ❌ выше.')
+    report = '\n'.join(lines)
+    await m.answer(report)
+    if SUPPORT_CHAT_ID and SUPPORT_CHAT_ID != ADMIN_CHAT_ID and m.chat.id != SUPPORT_CHAT_ID:
+        await send_support(report)
+
+
 @dp.message(Command('check'))
 async def h_check(m: Message):
     if m.chat.id != ADMIN_CHAT_ID:
@@ -1393,7 +1470,7 @@ async def start_http():
 
 # ---------------- запуск ----------------
 async def main():
-    global HTTP, bot
+    global HTTP, bot, TASKS
     if not BOT_TOKEN or not KULTURA_KEY:
         log.error('Нет BOT_TOKEN или KULTURA_KEY — задай их в переменных окружения.')
         return
@@ -1405,14 +1482,22 @@ async def main():
         log.warning('стартовая загрузка не удалась: %s', e)
         await notify_fail('startup', e)
     await start_http()
-    asyncio.create_task(reminders_loop())
-    asyncio.create_task(invites_loop())
-    asyncio.create_task(appts_watch_loop())
+    TASKS = {
+        'reminders': asyncio.create_task(reminders_loop()),
+        'invites': asyncio.create_task(invites_loop()),
+        'watch': asyncio.create_task(appts_watch_loop()),
+    }
     try:
         uname = (await bot.get_me()).username
         log.info('бот запущен: @%s', uname)
-        await send_admin('🟢 Бот запущен · @%s · v13\nПоддержка: %s · Дозор записей: активен'
-                         % (uname, 'настроена' if SUPPORT_CHAT_ID else 'НЕ настроена (запросы пойдут сюда)'))
+        if SUPPORT_CHAT_ID and SUPPORT_CHAT_ID == ADMIN_CHAT_ID:
+            sup_note = 'настроена, но совпадает с админом — проверь SUPPORT_CHAT_ID'
+        elif SUPPORT_CHAT_ID:
+            sup_note = 'настроена'
+        else:
+            sup_note = 'НЕ настроена (запросы пойдут сюда)'
+        await send_admin('🟢 Бот запущен · @%s · v16\nПоддержка: %s · Дозор записей: активен'
+                         % (uname, sup_note))
     except Exception as e:
         log.warning('стартовое уведомление не отправлено: %s', e)
     await dp.start_polling(bot)
