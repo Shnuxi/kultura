@@ -208,7 +208,7 @@ async def send_admin(text):
         try:
             await bot.send_message(ADMIN_CHAT_ID, text)
         except Exception as e:
-            log.warning('не удалось отправить уведомление админу: %s', e)
+            log.warning('НЕ доставлено админу (%s): %s', e, text[:200])
 
 
 async def send_support(text):
@@ -473,10 +473,12 @@ async def do_create(chat):
         'id': uid(), 'date': p['date'], 'start': p['time'], 'dur': dur,
         'serviceId': svc['id'], 'price': price, 'status': 'new', 'note': note,
         'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0,
-        'source': 'bot', 'tg': chat, 'remind2h': False,
+        'source': 'bot', 'tg': chat, 'remind2h': False, 'notified': True,
     }
     await sb_upsert_one('appointments', appt)
     STATE['appointments'].append(appt)
+    KNOWN_APPTS.add(appt['id'])
+    KNOWN_STATUS[appt['id']] = 'new'
     PENDING.pop(chat, None)
     msg = ('✨ Готово! Запись создана:\n\n'
            '<b>%s</b> · %s\n'
@@ -513,6 +515,7 @@ async def set_status(c, appt_id, status, word):
     await c.message.edit_reply_markup(reply_markup=None)
     await c.message.answer('Запись %s.' % word)
     if status == 'canceled':
+        KNOWN_STATUS[appt['id']] = 'canceled'
         await send_admin('Клиент отменил запись: %s, %s %s%s'
                          % (appt.get('date'), appt.get('start'), (svc or {}).get('name') or '',
                             ' · 💸 бонусы вернутся клиенту' if (appt.get('bonusSpent') or 0) > 0 else ''))
@@ -802,9 +805,6 @@ async def h_promo(m: Message, state: FSMContext):
 @dp.callback_query(F.data == 'tech')
 async def cb_tech(c: CallbackQuery):
     await c.answer()
-    if not SUPPORT_CHAT_ID:
-        await c.message.answer('🛟 Поддержка временно недоступна. Попробуйте, пожалуйста, позже.')
-        return
     await c.message.answer('🛟 Опишите, что случилось — одним сообщением.\nПоддержка ответит вам здесь.',
                            reply_markup=ReplyKeyboardRemove())
 
@@ -821,14 +821,16 @@ async def h_tech(m: Message, state: FSMContext):
     body = ('🛟 Вопрос от клиента\nИмя: %s\nТелефон: %s\nTelegram: %s (id %s)\n\n%s'
             % ((cl or {}).get('name') or m.from_user.full_name, (cl or {}).get('phone') or '—',
                uname, m.chat.id, text))
-    try:
-        await bot.send_message(SUPPORT_CHAT_ID, body)
-    except Exception as e:
-        log.warning('не удалось переслать вопрос в поддержку: %s', e)
-        await notify_fail('support', e)
-        await m.answer('🛟 Не получилось передать вопрос. Попробуйте ещё раз позже.', reply_markup=main_menu())
-        return
-    await m.answer('🛟 Передал ваш вопрос поддержке. Ответим здесь.', reply_markup=main_menu())
+    if SUPPORT_CHAT_ID:
+        try:
+            await bot.send_message(SUPPORT_CHAT_ID, body)
+        except Exception as e:
+            log.warning('не удалось переслать вопрос в поддержку: %s', e)
+            await notify_fail('support', e)
+            await send_admin(body + '\n(дубль: поддержка недоступна)')
+    else:
+        await send_admin(body + '\n(поддержка не настроена — запрос пойдёт админу)')
+    await m.answer('🛟 Передал ваш вопрос. Ответим здесь.', reply_markup=main_menu())
 
 
 @dp.callback_query(F.data.startswith('cat:'))
@@ -1267,6 +1269,72 @@ async def cb_try(c: CallbackQuery):
                            if ok else '❌ Не доставлено — смотри логи.')
 
 
+KNOWN_APPTS = set()
+KNOWN_STATUS = {}
+
+
+async def announce_appt(a, missed=False):
+    cl = next((c for c in STATE['clients'] if c.get('id') == a.get('clientId')), None)
+    svc = next((s for s in STATE['services'] if s.get('id') == a.get('serviceId')), None)
+    tag = 'бот' if a.get('source') == 'bot' else 'панель'
+    await send_admin('📝 %s (%s): %s, %s — %s, %s %s, %s%s'
+                     % ('Догоняющая запись' if missed else 'Новая запись', tag,
+                        (cl or {}).get('name') or '?', (cl or {}).get('phone') or '?',
+                        (svc or {}).get('name') or '?', bc.fmt_day(a.get('date') or ''),
+                        a.get('start') or '', bc.fmt_money(a.get('price') or 0),
+                        (' · ' + a['note']) if a.get('note') else ''))
+
+
+async def mark_notified(a):
+    a['notified'] = True
+    try:
+        await sb_upsert_one('appointments', a)
+    except Exception as ue:
+        log.warning('не удалось пометить notified: %s', ue)
+
+
+async def watch_pass(first=False):
+    await refresh()
+    now_d = bc.now_ds()
+    for a in list(STATE['appointments']):
+        aid = a.get('id')
+        if not aid:
+            continue
+        st = a.get('status')
+        if aid not in KNOWN_APPTS:
+            KNOWN_APPTS.add(aid)
+            KNOWN_STATUS[aid] = st
+            if st == 'canceled' or (a.get('date') or '') <= now_d:
+                continue
+            if not a.get('notified'):
+                await announce_appt(a, missed=first)
+                await mark_notified(a)
+            continue
+        prev = KNOWN_STATUS.get(aid)
+        KNOWN_STATUS[aid] = st
+        if prev and prev != 'canceled' and st == 'canceled':
+            svc = next((s for s in STATE['services'] if s.get('id') == a.get('serviceId')), None)
+            await send_admin('❌ Запись отменена (панель): %s, %s — %s'
+                             % (bc.fmt_day(a.get('date') or ''), a.get('start') or '',
+                                (svc or {}).get('name') or '?'))
+
+
+async def appts_watch_loop():
+    # Первый проход: о будущих записях без отметки notified сообщаем — так дозор
+    # «догоняет» уведомления, пропущенные пока бот спал, и записи из панели.
+    try:
+        await watch_pass(first=True)
+    except Exception as e:
+        log.warning('первичный обход записей не удался: %s', e)
+    while True:
+        await asyncio.sleep(60)
+        try:
+            await watch_pass()
+        except Exception as e:
+            if alert_due('watch:%s' % type(e).__name__):
+                await notify_fail('watch', e)
+
+
 async def reminders_loop():
     while True:
         try:
@@ -1339,7 +1407,14 @@ async def main():
     await start_http()
     asyncio.create_task(reminders_loop())
     asyncio.create_task(invites_loop())
-    log.info('бот запущен: @%s', (await bot.get_me()).username)
+    asyncio.create_task(appts_watch_loop())
+    try:
+        uname = (await bot.get_me()).username
+        log.info('бот запущен: @%s', uname)
+        await send_admin('🟢 Бот запущен · @%s · v13\nПоддержка: %s · Дозор записей: активен'
+                         % (uname, 'настроена' if SUPPORT_CHAT_ID else 'НЕ настроена (запросы пойдут сюда)'))
+    except Exception as e:
+        log.warning('стартовое уведомление не отправлено: %s', e)
     await dp.start_polling(bot)
 
 
