@@ -258,3 +258,17 @@ def bonus_state(appts, settings, client):
             if not exp_date or p[1] < exp_date:
                 exp_date = p[1]
     return {'bal': bal, 'exp_sum': exp_sum, 'exp_date': exp_date}
+
+
+def check_promo(code, settings):
+    """Промокод. Пока список промокодов не составлен, всегда (False, 0) —
+    бот отвечает «не найден». Когда промокоды составим, достаточно передать
+    settings['promos'] = [{'code': 'WELCOME', 'pct': 10, ...}] — регистр кода
+    не важен. Возвращает (ок, процент скидки)."""
+    code = str(code or '').strip().upper()
+    if not code:
+        return False, 0
+    for pr in ((settings or {}).get('promos') or []):
+        if str(pr.get('code') or '').strip().upper() == code:
+            return True, int(pr.get('pct') or 0)
+    return False, 0

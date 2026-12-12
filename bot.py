@@ -121,8 +121,54 @@ def find_service(sid):
     return next((s for s in STATE['services'] if s.get('id') == sid), None)
 
 
+CAT_BY_NAME = {
+    'Реконструкция ORGANIC BROW': 'brows',
+    'Сет 1. ORGANIC BROW: глубокий уход без коррекции и окрашивания': 'brows',
+    'Сет 2. ORGANIC BROW: уход + коррекция без окрашивания': 'brows',
+    'Сет 3. ORGANIC BROW: уход + коррекция и окрашивание': 'brows',
+    '«Я впервые у вас, доверяю вашему взгляду» / консультация при встрече': 'brows',
+    'Деликатное осветление + коррекция, окрашивание и уход': 'brows',
+    'Долговременная укладка (носибельность 1,5–2 месяца)': 'brows',
+    'Коррекция бровей': 'brows',
+    'Ламинирование бровей без окрашивания + коррекция и уход': 'brows',
+    'Окрашивание бровей без коррекции и ухода': 'brows',
+    'Оформление бровей / окрашивание + коррекция': 'brows',
+    'Мужское оформление бровей': 'men',
+    'Мужская коррекция бровей': 'men',
+    'Комплекс ORGANIC & ламинирование ресниц': 'lashes',
+    'Ламинирование бровей + ламинирование ресниц': 'lashes',
+    'Ламинирование бровей с окрашиванием & ламинирование ресниц': 'lashes',
+    'Оформление бровей + ламинирование ресниц': 'lashes',
+    'Исправление неудачного ламинирования ресниц': 'lashes',
+    'Корейское ламинирование ресниц': 'lashes',
+    'Ламинирование ресниц комплекс': 'lashes',
+    'Окрашивание ресниц': 'lashes',
+    'Снятие наращенных ресниц': 'lashes',
+}
+SUB_BY_NAME = {
+    'Сет 1. ORGANIC BROW: глубокий уход без коррекции и окрашивания': 'Сеты',
+    'Сет 2. ORGANIC BROW: уход + коррекция без окрашивания': 'Сеты',
+    'Сет 3. ORGANIC BROW: уход + коррекция и окрашивание': 'Сеты',
+    'Комплекс ORGANIC & ламинирование ресниц': 'Комплексы',
+    'Ламинирование бровей + ламинирование ресниц': 'Комплексы',
+    'Ламинирование бровей с окрашиванием & ламинирование ресниц': 'Комплексы',
+    'Оформление бровей + ламинирование ресниц': 'Комплексы',
+    'Ламинирование ресниц комплекс': 'Комплексы',
+}
+
+
 def cat_of(s):
-    return s.get('cat') or ''
+    c = s.get('cat')
+    if c:
+        return c
+    return CAT_BY_NAME.get(s.get('name') or '', '')
+
+
+def sub_of(s):
+    v = s.get('sub')
+    if v is not None:
+        return v
+    return SUB_BY_NAME.get(s.get('name') or '', '')
 
 
 def cats_present():
@@ -201,18 +247,57 @@ async def show_cats(chat):
     await bot.send_message(chat, 'Что будем делать? ✨', reply_markup=kb(rows))
 
 
-async def show_services(chat, cat):
+def group_services(cat):
+    """Структура как в панели: услуги без подпапки первыми, затем подпапки в порядке появления."""
     items = [s for s in STATE['services'] if cat_of(s) == cat]
-    items.sort(key=lambda s: (s.get('sub') or '', s.get('name') or ''))
-    rows = []
+    items.sort(key=lambda s: (s.get('name') or ''))
+    subs = {}
+    main = []
     for s in items:
+        sb = sub_of(s)
+        if sb:
+            subs.setdefault(sb, []).append(s)
+        else:
+            main.append(s)
+    return main, subs
+
+
+async def show_services(chat, cat):
+    main, subs = group_services(cat)
+    label = bc.CAT_LABELS.get(cat, cat) or 'Разное'
+    rows = []
+    for s in main:
         rows.append([InlineKeyboardButton(
             text='%s · %s' % (s.get('name') or 'Без названия', bc.fmt_price(s)),
             callback_data='svc:%s' % s['id'])])
+    for idx, (sub, items) in enumerate(subs.items()):
+        rows.append([InlineKeyboardButton(
+            text='📂 %s (%d)' % (sub, len(items)),
+            callback_data='sub:%s:%d' % (cat_code(cat), idx))])
     if not rows:
         rows.append([InlineKeyboardButton(text='(услуг пока нет)', callback_data='home')])
     rows.append([InlineKeyboardButton(text='↩ В меню', callback_data='home')])
-    await bot.send_message(chat, 'Выбираем услугу ✨', reply_markup=kb(rows))
+    await bot.send_message(chat, '%s %s — выбираем услугу ✨' % (CAT_EMOJI.get(cat, '✦'), label), reply_markup=kb(rows))
+    PENDING.setdefault(chat, {})['back'] = 'cat:%s' % cat_code(cat)
+
+
+async def show_sub(chat, cat, idx):
+    main, subs = group_services(cat)
+    keys = list(subs.keys())
+    if idx < 0 or idx >= len(keys):
+        await show_services(chat, cat)
+        return
+    sub = keys[idx]
+    label = bc.CAT_LABELS.get(cat, cat) or 'Разное'
+    rows = []
+    for s in subs[sub]:
+        rows.append([InlineKeyboardButton(
+            text='%s · %s' % (s.get('name') or 'Без названия', bc.fmt_price(s)),
+            callback_data='svc:%s' % s['id'])])
+    rows.append([InlineKeyboardButton(text='⬅ %s' % label, callback_data='cat:' + cat_code(cat)),
+                 InlineKeyboardButton(text='↩ В меню', callback_data='home')])
+    await bot.send_message(chat, '%s %s · %s ✨' % (CAT_EMOJI.get(cat, '✦'), label, sub), reply_markup=kb(rows))
+    PENDING.setdefault(chat, {})['back'] = 'sub:%s:%d' % (cat_code(cat), idx)
 
 
 async def show_days(chat):
@@ -271,6 +356,9 @@ async def show_summary(chat):
     if cl and cl.get('bday') and bc.bday_window_ok(cl['bday'], p['date']):
         bday_pct = 10
         price = bc.price_with_quiet(price, bday_pct)
+    promo_pct = int(p.get('promo_pct') or 0)
+    if promo_pct:
+        price = bc.price_with_quiet(price, promo_pct)
     lines = ['✨ Проверьте детали:\n\n<b>%s</b>' % (svc.get('name') or ''),
              '📅 %s · ⏰ %s' % (bc.fmt_day(p['date']), t),
              '⏳ %d мин · 💰 %s' % (svc.get('dur') or 30, bc.fmt_money(price))]
@@ -278,6 +366,8 @@ async def show_summary(chat):
         lines[-1] += ' (тихие часы, −%d%%)' % pct
     if bday_pct:
         lines[-1] += ' · 🎂 скидка ДР, −%d%%' % bday_pct
+    if promo_pct:
+        lines[-1] += ' · 🎟 промокод %s, −%d%%' % (p.get('promo') or '', promo_pct)
     st = STATE['settings']
     rate = int(st.get('bonusRate') or 0) if st.get('bonusOn') else 0
     if rate > 0 and price > 0:
@@ -287,6 +377,8 @@ async def show_summary(chat):
     rows = [
         [InlineKeyboardButton(text='✅ Записаться', callback_data='go')],
         [InlineKeyboardButton(text='⬅ Изменить время', callback_data='backday')],
+        [InlineKeyboardButton(text='🎟 Изменить промокод' if p.get('promo') else '🎟 Промокод',
+                              callback_data='promo')],
         [InlineKeyboardButton(text='✕ Отмена', callback_data='home')],
     ]
     await bot.send_message(chat, '\n'.join(lines), reply_markup=kb(rows))
@@ -316,7 +408,16 @@ async def do_create(chat):
     if cl and cl.get('bday') and bc.bday_window_ok(cl['bday'], p['date']):
         bday_pct = 10
         price = bc.price_with_quiet(price, bday_pct)
-    note = '🎂 скидка ДР −10%' if bday_pct else ''
+    promo_pct = int(p.get('promo_pct') or 0)
+    promo = p.get('promo') if promo_pct else ''
+    if promo_pct:
+        price = bc.price_with_quiet(price, promo_pct)
+    notes = []
+    if bday_pct:
+        notes.append('🎂 скидка ДР −10%')
+    if promo:
+        notes.append('🎟 промокод %s' % promo)
+    note = ' · '.join(notes)
     if cl is None:
         cl2 = find_client_by_phone(p.get('phone') or '')
         if cl2 is not None and not cl2.get('bl'):
@@ -348,7 +449,8 @@ async def do_create(chat):
     await send_admin('Новая запись (бот): %s, %s — %s, %s %s, %s%s'
                      % (cl.get('name') or '?', cl.get('phone') or '?', svc.get('name') or '?',
                         bc.fmt_day(appt['date']), appt['start'], bc.fmt_money(price),
-                        ' · 🎂 скидка ДР' if bday_pct else ''))
+                        ' · 🎂 скидка ДР' if bday_pct else '',
+                        ' · 🎟 промокод %s' % promo if promo else ''))
 
 
 async def set_status(c, appt_id, status, word):
@@ -372,6 +474,7 @@ class Book(StatesGroup):
     name = State()
     phone = State()
     bday = State()
+    promo = State()
 
 
 @dp.message(CommandStart())
@@ -539,6 +642,26 @@ async def h_phone(m: Message, state: FSMContext):
     await show_cats(m.chat.id)
 
 
+@dp.message(Book.promo)
+async def h_promo(m: Message, state: FSMContext):
+    code = (m.text or '').strip().upper()
+    await state.clear()
+    p = PENDING.get(m.chat.id) or {}
+    if not p.get('serviceId'):
+        await m.answer('Промокод вводится при записи: выберите услугу и до «Записаться» нажмите «🎟 Промокод».',
+                       reply_markup=ReplyKeyboardRemove())
+        return
+    ok, pct = bc.check_promo(code, STATE['settings'])
+    if ok:
+        p['promo'] = code
+        p['promo_pct'] = pct
+        await m.answer('🎟 Промокод применён: −%d%%' % pct, reply_markup=ReplyKeyboardRemove())
+    else:
+        await m.answer('Такого промокода нет ✨ Проверьте написание — возможно, акция ещё не началась.',
+                       reply_markup=ReplyKeyboardRemove())
+    await show_summary(m.chat.id)
+
+
 @dp.callback_query(F.data.startswith('cat:'))
 async def cb_cat(c: CallbackQuery):
     await c.answer()
@@ -549,7 +672,21 @@ async def cb_cat(c: CallbackQuery):
 async def cb_backcat(c: CallbackQuery):
     await c.answer()
     PENDING.get(c.from_user.id, {}).pop('serviceId', None)
-    await show_cats(c.message.chat.id)
+    back = PENDING.get(c.from_user.id, {}).get('back') or ''
+    if back.startswith('sub:'):
+        _, code, idx = back.split(':', 2)
+        await show_sub(c.message.chat.id, cat_by_code(code), int(idx))
+    elif back.startswith('cat:'):
+        await show_services(c.message.chat.id, cat_by_code(back.split(':', 1)[1]))
+    else:
+        await show_cats(c.message.chat.id)
+
+
+@dp.callback_query(F.data.startswith('sub:'))
+async def cb_sub(c: CallbackQuery):
+    await c.answer()
+    _, code, idx = c.data.split(':', 2)
+    await show_sub(c.message.chat.id, cat_by_code(code), int(idx))
 
 
 @dp.callback_query(F.data == 'backday')
@@ -557,6 +694,13 @@ async def cb_backday(c: CallbackQuery):
     await c.answer()
     PENDING.get(c.from_user.id, {}).pop('date', None)
     await show_days(c.message.chat.id)
+
+
+@dp.callback_query(F.data == 'promo')
+async def cb_promo(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.set_state(Book.promo)
+    await c.message.answer('🎟 Напишите промокод одним сообщением:', reply_markup=ReplyKeyboardRemove())
 
 
 @dp.callback_query(F.data.startswith('svc:'))
