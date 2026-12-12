@@ -14,6 +14,7 @@ import base64
 import logging
 import os
 import random
+import re
 import time
 from datetime import datetime
 
@@ -27,7 +28,8 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton,
-                           InlineKeyboardMarkup, Message)
+                           InlineKeyboardMarkup, KeyboardButton, Message,
+                           ReplyKeyboardMarkup, ReplyKeyboardRemove)
 
 import booking_core as bc
 
@@ -108,6 +110,13 @@ def find_client(cid):
     return next((c for c in STATE['clients'] if c.get('id') == cid), None)
 
 
+def find_client_by_phone(ph):
+    key = bc.phone_key(ph)
+    if not key:
+        return None
+    return next((c for c in STATE['clients'] if bc.phone_key(c.get('phone') or '') == key), None)
+
+
 def find_service(sid):
     return next((s for s in STATE['services'] if s.get('id') == sid), None)
 
@@ -162,9 +171,20 @@ def kb(rows):
 
 def main_menu():
     return kb([
-        [InlineKeyboardButton(text='Записаться', callback_data='book')],
-        [InlineKeyboardButton(text='Мои записи', callback_data='mine')],
+        [InlineKeyboardButton(text='✨ Записаться', callback_data='book')],
+        [InlineKeyboardButton(text='🗓 Мои записи', callback_data='mine')],
+        [InlineKeyboardButton(text='👤 Мой профиль', callback_data='me')],
     ])
+
+
+def contact_kb():
+    return ReplyKeyboardMarkup(keyboard=[
+        [KeyboardButton(text='📱 Поделиться контактом', request_contact=True)],
+        [KeyboardButton(text='✍️ Ввести вручную')],
+    ], resize_keyboard=True, one_time_keyboard=True)
+
+
+CAT_EMOJI = {'brows': '🪶', 'lashes': '✨', 'men': '💈', '': '✦'}
 
 
 async def show_cats(chat):
@@ -172,12 +192,13 @@ async def show_cats(chat):
     rows = []
     if len(cats) > 1:
         for c in cats:
-            rows.append([InlineKeyboardButton(text=bc.CAT_LABELS.get(c, c) or 'Разное', callback_data='cat:' + cat_code(c))])
+            label = bc.CAT_LABELS.get(c, c) or 'Разное'
+            rows.append([InlineKeyboardButton(text='%s %s' % (CAT_EMOJI.get(c, '✦'), label), callback_data='cat:' + cat_code(c))])
     else:
         await show_services(chat, cats[0] if cats else '')
         return
-    rows.append([InlineKeyboardButton(text='В главное меню', callback_data='home')])
-    await bot.send_message(chat, 'Выбери раздел:', reply_markup=kb(rows))
+    rows.append([InlineKeyboardButton(text='↩ В меню', callback_data='home')])
+    await bot.send_message(chat, 'Что будем делать? ✨', reply_markup=kb(rows))
 
 
 async def show_services(chat, cat):
@@ -190,8 +211,8 @@ async def show_services(chat, cat):
             callback_data='svc:%s' % s['id'])])
     if not rows:
         rows.append([InlineKeyboardButton(text='(услуг пока нет)', callback_data='home')])
-    rows.append([InlineKeyboardButton(text='В главное меню', callback_data='home')])
-    await bot.send_message(chat, 'Выбери услугу:', reply_markup=kb(rows))
+    rows.append([InlineKeyboardButton(text='↩ В меню', callback_data='home')])
+    await bot.send_message(chat, 'Выбираем услугу ✨', reply_markup=kb(rows))
 
 
 async def show_days(chat):
@@ -203,9 +224,9 @@ async def show_days(chat):
     if not rows:
         await bot.send_message(chat, 'На ближайшие две недели свободных рабочих дней нет.')
         return
-    rows.append([InlineKeyboardButton(text='Назад к услугам', callback_data='backcat'),
-                 InlineKeyboardButton(text='Отмена', callback_data='home')])
-    await bot.send_message(chat, 'Выбери день:', reply_markup=kb(rows))
+    rows.append([InlineKeyboardButton(text='⬅ Назад', callback_data='backcat'),
+                 InlineKeyboardButton(text='✕ Отмена', callback_data='home')])
+    await bot.send_message(chat, 'Когда удобно? 📅', reply_markup=kb(rows))
 
 
 async def show_slots(chat, ds):
@@ -222,7 +243,7 @@ async def show_slots(chat, ds):
         nm = bc.now_min()
         slots = [(t, q) for (t, q) in slots if bc.to_min(t) >= nm]
     if not slots:
-        await bot.send_message(chat, 'На %s всё занято. Выбери другой день.' % bc.fmt_day(ds))
+        await bot.send_message(chat, 'На %s свободных окон не осталось — посмотрите другой день ✨' % bc.fmt_day(ds))
         await show_days(chat)
         return
     rows = []
@@ -230,9 +251,9 @@ async def show_slots(chat, ds):
         rows.append([InlineKeyboardButton(
             text=t if not q else '%s · -%d%%' % (t, q),
             callback_data='time:%s:%s' % (ds, t)) for (t, q) in slots[i:i + 4]])
-    rows.append([InlineKeyboardButton(text='Другой день', callback_data='backday'),
-                 InlineKeyboardButton(text='Отмена', callback_data='home')])
-    await bot.send_message(chat, '%s — свободное время:' % bc.fmt_day(ds), reply_markup=kb(rows))
+    rows.append([InlineKeyboardButton(text='⬅ Другой день', callback_data='backday'),
+                 InlineKeyboardButton(text='✕ Отмена', callback_data='home')])
+    await bot.send_message(chat, '📅 %s — свободные окна:' % bc.fmt_day(ds), reply_markup=kb(rows))
 
 
 async def show_summary(chat):
@@ -245,18 +266,28 @@ async def show_summary(chat):
     pct = bc.quiet_pct(STATE['settings'], bc.to_min(t))
     base = int(svc.get('price') or 0)
     price = bc.price_with_quiet(base, pct)
-    lines = ['Услуга: <b>%s</b>' % (svc.get('name') or ''),
-             'Длительность: %d мин' % (svc.get('dur') or 30),
-             'Дата: <b>%s, %s</b>' % (bc.fmt_day(p['date']), t),
-             'Цена: %s' % bc.fmt_money(price)]
+    cl = find_client_by_tg(chat)
+    bday_pct = 0
+    if cl and cl.get('bday') and bc.bday_window_ok(cl['bday'], p['date']):
+        bday_pct = 10
+        price = bc.price_with_quiet(price, bday_pct)
+    lines = ['✨ Проверьте детали:\n\n<b>%s</b>' % (svc.get('name') or ''),
+             '📅 %s · ⏰ %s' % (bc.fmt_day(p['date']), t),
+             '⏳ %d мин · 💰 %s' % (svc.get('dur') or 30, bc.fmt_money(price))]
     if pct:
         lines[-1] += ' (тихие часы, −%d%%)' % pct
-    cl = find_client_by_tg(chat)
-    lines.append('Имя: %s' % (cl.get('name') if cl else p.get('name', '')))
-    lines.append('Телефон: %s' % (cl.get('phone') if cl else p.get('phone', '')))
+    if bday_pct:
+        lines[-1] += ' · 🎂 скидка ДР, −%d%%' % bday_pct
+    st = STATE['settings']
+    rate = int(st.get('bonusRate') or 0) if st.get('bonusOn') else 0
+    if rate > 0 and price > 0:
+        lines.append('✨ Вернётся бонусами: %s (+%d%%)' % (bc.fmt_money(price * rate // 100), rate))
+    lines.append('👤 %s' % (cl.get('name') if cl else p.get('name', '')))
+    lines.append('📞 %s' % (cl.get('phone') if cl else p.get('phone', '')))
     rows = [
-        [InlineKeyboardButton(text='Записаться', callback_data='go')],
-        [InlineKeyboardButton(text='Отмена', callback_data='home')],
+        [InlineKeyboardButton(text='✅ Записаться', callback_data='go')],
+        [InlineKeyboardButton(text='⬅ Изменить время', callback_data='backday')],
+        [InlineKeyboardButton(text='✕ Отмена', callback_data='home')],
     ]
     await bot.send_message(chat, '\n'.join(lines), reply_markup=kb(rows))
 
@@ -275,36 +306,49 @@ async def do_create(chat):
     t_min = bc.to_min(p['time'])
     dur = int(svc.get('dur') or 30)
     if not bc.slot_free(STATE['settings'], p['date'], t_min, dur, STATE['appointments']):
-        await bot.send_message(chat, 'Увы, это время только что заняли. Выбери другое:')
+        await bot.send_message(chat, 'Увы, это время только что заняли. Выберите другое:')
         await show_slots(chat, p['date'])
         return
     pct = bc.quiet_pct(STATE['settings'], t_min)
     price = bc.price_with_quiet(int(svc.get('price') or 0), pct)
     cl = find_client_by_tg(chat)
+    bday_pct = 0
+    if cl and cl.get('bday') and bc.bday_window_ok(cl['bday'], p['date']):
+        bday_pct = 10
+        price = bc.price_with_quiet(price, bday_pct)
+    note = '🎂 скидка ДР −10%' if bday_pct else ''
     if cl is None:
-        cl = {'id': uid(), 'name': p.get('name', ''), 'phone': p.get('phone', ''), 'note': '', 'tg': chat}
-        await sb_upsert_one('clients', cl)
-        STATE['clients'].append(cl)
+        cl2 = find_client_by_phone(p.get('phone') or '')
+        if cl2 is not None and not cl2.get('bl'):
+            cl = cl2
+            cl['tg'] = chat
+            await sb_upsert_one('clients', cl)
+        else:
+            cl = {'id': uid(), 'name': p.get('name', ''), 'phone': p.get('phone', ''), 'note': '', 'tg': chat}
+            await sb_upsert_one('clients', cl)
+            STATE['clients'].append(cl)
     appt = {
         'id': uid(), 'date': p['date'], 'start': p['time'], 'dur': dur,
-        'serviceId': svc['id'], 'price': price, 'status': 'new', 'note': '',
+        'serviceId': svc['id'], 'price': price, 'status': 'new', 'note': note,
         'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0,
         'source': 'bot', 'tg': chat, 'remind2h': False,
     }
     await sb_upsert_one('appointments', appt)
     STATE['appointments'].append(appt)
     PENDING.pop(chat, None)
-    msg = ('Готово! Ты записан(а):\n\n'
-           '%s\n%s, %s\n%s\n\n'
-           'Статус: новая. Подтверди, пожалуйста, что время тебе подходит:'
-           % (svc.get('name') or '', bc.fmt_day(appt['date']), appt['start'], bc.fmt_money(price)))
+    msg = ('✨ Готово! Запись создана:\n\n'
+           '<b>%s</b> · %s\n'
+           '📅 %s · ⏰ %s\n\n'
+           'Подтвердите, что время Вам подходит 👇'
+           % (svc.get('name') or '', bc.fmt_money(price), bc.fmt_day(appt['date']), appt['start']))
     await bot.send_message(chat, msg, reply_markup=kb([
-        [InlineKeyboardButton(text='Подтверждаю', callback_data='ok:' + appt['id'])],
-        [InlineKeyboardButton(text='Не смогу', callback_data='no:' + appt['id'])],
+        [InlineKeyboardButton(text='✅ Подтверждаю', callback_data='ok:' + appt['id'])],
+        [InlineKeyboardButton(text='🚫 Не смогу', callback_data='no:' + appt['id'])],
     ]))
-    await send_admin('Новая запись (бот): %s, %s — %s, %s %s, %s'
+    await send_admin('Новая запись (бот): %s, %s — %s, %s %s, %s%s'
                      % (cl.get('name') or '?', cl.get('phone') or '?', svc.get('name') or '?',
-                        bc.fmt_day(appt['date']), appt['start'], bc.fmt_money(price)))
+                        bc.fmt_day(appt['date']), appt['start'], bc.fmt_money(price),
+                        ' · 🎂 скидка ДР' if bday_pct else ''))
 
 
 async def set_status(c, appt_id, status, word):
@@ -324,22 +368,24 @@ async def set_status(c, appt_id, status, word):
 
 # ---------------- FSM ----------------
 class Book(StatesGroup):
+    contact = State()
     name = State()
     phone = State()
+    bday = State()
 
 
 @dp.message(CommandStart())
 async def cmd_start(m: Message, state: FSMContext):
     await state.clear()
     PENDING.pop(m.chat.id, None)
-    await m.answer('Привет! Это запись в «КУЛЬТУРА by Alexandrova».\n'
-                   'Выбери услугу, день и время — подтверждение в один тап.',
+    await m.answer('Здравствуйте! ✨ Бот онлайн-записи «КУЛЬТУРА by Alexandrova».\n\n'
+                   'Выберите услугу, день и время — всё займёт пару тапов.',
                    reply_markup=main_menu())
 
 
 @dp.message(Command('id'))
 async def cmd_id(m: Message):
-    await m.answer('Твой chat id (для уведомлений администратору):\n<code>%s</code>' % m.chat.id)
+    await m.answer('Ваш chat id (для уведомлений администратору):\n<code>%s</code>' % m.chat.id)
 
 
 @dp.callback_query(F.data == 'home')
@@ -347,7 +393,76 @@ async def cb_home(c: CallbackQuery, state: FSMContext):
     await c.answer()
     await state.clear()
     PENDING.pop(c.from_user.id, None)
-    await c.message.answer('Главное меню:', reply_markup=main_menu())
+    await c.message.answer('✨ КУЛЬТУРА — главное меню:', reply_markup=main_menu())
+
+
+async def show_profile(chat):
+    cl = find_client_by_tg(chat)
+    if not cl:
+        await bot.send_message(chat, 'Профиля пока нет — запишитесь на услугу, и он появится автоматически ✨',
+                               reply_markup=main_menu())
+        return
+    bs = bc.bonus_state(STATE['appointments'], STATE['settings'], cl)
+    bday = cl.get('bday') or ''
+    lines = ['👤 Ваш профиль\n',
+             'Имя: %s' % (cl.get('name') or '—'),
+             '📞 %s' % (cl.get('phone') or '—')]
+    if bday:
+        lines.append('🎂 Дата рождения: %s' % bc.bday_iso_to_ddmmyyyy(bday))
+    lines.append('✨ Бонусы: %s' % bc.fmt_money(max(bs['bal'], 0)))
+    if bs['exp_sum'] > 0 and bs['exp_date']:
+        lines.append('⌛️ Сгорит %s до %s' % (bc.fmt_money(bs['exp_sum']), bc.fmt_day(bs['exp_date'])))
+    rows = [
+        [InlineKeyboardButton(text='🎂 ' + ('Изменить дату рождения' if bday else 'Добавить дату рождения'),
+                              callback_data='bday')],
+        [InlineKeyboardButton(text='✨ Записаться', callback_data='book')],
+        [InlineKeyboardButton(text='↩ В меню', callback_data='home')],
+    ]
+    text = '\n'.join(lines)
+    if not bday:
+        text += '\n\n🎂 Укажите дату рождения — в Ваш день рождения скидка 10% ✨'
+    await bot.send_message(chat, text, reply_markup=kb(rows))
+
+
+@dp.callback_query(F.data == 'me')
+async def cb_me(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await refresh()
+    await show_profile(c.from_user.id)
+
+
+@dp.callback_query(F.data == 'bday')
+async def cb_bday(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await state.set_state(Book.bday)
+    await c.message.answer('Введите дату рождения в формате ДД.ММ.ГГГГ\n(например, 12.05.1990):')
+
+
+@dp.message(Book.bday)
+async def h_bday(m: Message, state: FSMContext):
+    s = (m.text or '').strip()
+    mt = re.match(r'^(\d{1,2})[.\-/ ](\d{1,2})[.\-/ ](\d{4})$', s)
+    iso = ''
+    if mt:
+        dd, mm, yy = int(mt.group(1)), int(mt.group(2)), int(mt.group(3))
+        try:
+            datetime(yy, mm, dd)
+            iso = '%04d-%02d-%02d' % (yy, mm, dd)
+        except ValueError:
+            iso = ''
+    if not iso:
+        await m.answer('Не похоже на дату. Формат: ДД.ММ.ГГГГ, например 12.05.1990')
+        return
+    cl = find_client_by_tg(m.chat.id)
+    if not cl:
+        await state.clear()
+        await m.answer('Профиля пока нет — запишитесь на услугу, и он появится.', reply_markup=main_menu())
+        return
+    cl['bday'] = iso
+    await sb_upsert_one('clients', cl)
+    await state.clear()
+    await m.answer('Готово! 🎂 Дата рождения сохранена. В Ваш день рождения — скидка 10% ✨')
+    await show_profile(m.chat.id)
 
 
 @dp.callback_query(F.data == 'book')
@@ -357,35 +472,70 @@ async def cb_book(c: CallbackQuery, state: FSMContext):
     PENDING.pop(c.from_user.id, None)
     cl = find_client_by_tg(c.from_user.id)
     if cl is not None and cl.get('bl'):
-        await c.message.answer('Онлайн-запись для тебя закрыта. Напиши администратору — всё решим.')
+        await c.message.answer('Онлайн-запись для Вас закрыта. Напишите администратору — всё решим.')
         return
     if cl is None:
-        await state.set_state(Book.name)
-        await c.message.answer('Как тебя зовут?')
+        await state.set_state(Book.contact)
+        await c.message.answer('Для записи нужны имя и телефон — поделитесь контактом одним тапом 👇',
+                               reply_markup=contact_kb())
         return
     await show_cats(c.message.chat.id)
+
+
+@dp.message(Book.contact)
+async def h_contact(m: Message, state: FSMContext):
+    if m.contact and m.contact.phone_number:
+        ph = bc.norm_phone(m.contact.phone_number)
+        if not ph:
+            await m.answer('Не похоже на телефон. Введите номер вручную, например: 8 985 011-93-96')
+            await state.set_state(Book.phone)
+            return
+        name = (m.contact.first_name or m.from_user.first_name or '').strip()[:60]
+        cl2 = find_client_by_phone(ph)
+        if cl2 is not None and not cl2.get('bl'):
+            cl2['tg'] = m.chat.id
+            await sb_upsert_one('clients', cl2)
+            await state.clear()
+            await m.answer('Рады видеть Вас снова, %s! Выберите услугу.' % (cl2.get('name') or ''),
+                           reply_markup=ReplyKeyboardRemove())
+            await show_cats(m.chat.id)
+            return
+        PENDING[m.chat.id] = {'name': name, 'phone': ph}
+        await state.clear()
+        await m.answer('Спасибо, %s! Теперь выберите услугу.' % (name or 'гость'),
+                       reply_markup=ReplyKeyboardRemove())
+        await show_cats(m.chat.id)
+        return
+    text = (m.text or '').strip()
+    if text and text != '✍️ Ввести вручную':
+        await state.set_state(Book.name)
+        await h_name(m, state)
+        return
+    await state.set_state(Book.name)
+    await m.answer('Как Вас зовут? ✨', reply_markup=ReplyKeyboardRemove())
 
 
 @dp.message(Book.name)
 async def h_name(m: Message, state: FSMContext):
     name = (m.text or '').strip()[:60]
     if not name:
-        await m.answer('Напиши имя текстом 🙂')
+        await m.answer('Напишите имя текстом 🙂')
         return
     PENDING[m.chat.id] = {'name': name}
     await state.set_state(Book.phone)
-    await m.answer('Приятно познакомиться, %s! Твой телефон для связи (в любом формате):' % name)
+    await m.answer('Приятно познакомиться, %s! Телефон для связи (в любом формате):' % name,
+                   reply_markup=ReplyKeyboardRemove())
 
 
 @dp.message(Book.phone)
 async def h_phone(m: Message, state: FSMContext):
     ph = bc.norm_phone(m.text or '')
     if not ph:
-        await m.answer('Не похоже на телефон. Попробуй ещё раз, например: 8 985 011-93-96')
+        await m.answer('Не похоже на телефон. Попробуйте ещё раз, например: 8 985 011-93-96')
         return
     PENDING.setdefault(m.chat.id, {})['phone'] = ph
     await state.clear()
-    await m.answer('Спасибо! Теперь выбери услугу.')
+    await m.answer('Спасибо! Теперь выберите услугу.', reply_markup=ReplyKeyboardRemove())
     await show_cats(m.chat.id)
 
 
@@ -471,18 +621,19 @@ async def cb_mine(c: CallbackQuery):
                                     if a.get('clientId') == cl['id'] and a.get('date') >= bc.now_ds()
                                     and a.get('status') in ('new', 'confirmed')]
     if not rows_appts:
-        await c.message.answer('У тебя пока нет предстоящих записей.', reply_markup=main_menu())
+        await c.message.answer('Записей пока нет ✨ Запишитесь, когда будет удобно.',
+                               reply_markup=main_menu())
         return
     rows_appts.sort(key=lambda a: (a['date'], a['start']))
     lines = []
     kbrows = []
     for a in rows_appts:
         svc = find_service(a.get('serviceId'))
-        lines.append('%s, %s — %s (%s)' % (bc.fmt_day(a['date']), a['start'],
-                                           (svc or {}).get('name') or '?', bc.STATUS_LABELS.get(a.get('status'), '')))
-        kbrows.append([InlineKeyboardButton(text='Отменить %s %s' % (bc.fmt_day(a['date']), a['start']),
+        lines.append('%s · %s — %s (%s)' % (bc.fmt_day(a['date']), a['start'],
+                                            (svc or {}).get('name') or '?', bc.STATUS_LABELS.get(a.get('status'), '')))
+        kbrows.append([InlineKeyboardButton(text='✕ Отменить: %s, %s' % (bc.fmt_day(a['date']), a['start']),
                                             callback_data='rc:' + a['id'])])
-    await c.message.answer('Твои записи:\n\n' + '\n'.join(lines), reply_markup=kb(kbrows))
+    await c.message.answer('🗓 Ваши записи:\n\n' + '\n'.join(lines), reply_markup=kb(kbrows))
 
 
 @dp.callback_query(F.data.startswith('rc:'))
@@ -493,10 +644,10 @@ async def cb_rc(c: CallbackQuery):
     if not appt or appt.get('tg') != c.from_user.id:
         await c.message.answer('Запись не найдена.')
         return
-    await c.message.answer('Точно отменяем %s, %s?' % (bc.fmt_day(appt['date']), appt['start']),
+    await c.message.answer('Отменяем %s, %s?' % (bc.fmt_day(appt['date']), appt['start']),
                            reply_markup=kb([
-                               [InlineKeyboardButton(text='Да, отменить', callback_data='rc2:' + aid)],
-                               [InlineKeyboardButton(text='Оставить', callback_data='mine')],
+                               [InlineKeyboardButton(text='✕ Да, отменить', callback_data='rc2:' + aid)],
+                               [InlineKeyboardButton(text='↩ Оставить', callback_data='mine')],
                            ]))
 
 
@@ -510,7 +661,7 @@ async def cb_rc2(c: CallbackQuery):
         return
     appt['status'] = 'canceled'
     await sb_upsert_one('appointments', appt)
-    await c.message.answer('Запись отменена. Когда будешь готов(а) — запишись заново 🙂',
+    await c.message.answer('Запись отменена ✨ Когда будете готовы — обращайтесь.',
                            reply_markup=main_menu())
     await send_admin('Клиент отменил запись: %s, %s' % (appt.get('date'), appt.get('start')))
 
@@ -532,8 +683,8 @@ async def reminders_loop():
                 if 0 <= mins_left <= 120:
                     svc = find_service(a.get('serviceId'))
                     try:
-                        await bot.send_message(a['tg'], 'Напоминаю: сегодня в %s — %s. До встречи!'
-                                               % (a['start'], (svc or {}).get('name') or 'запись'))
+                        await bot.send_message(a['tg'], '🔔 Через пару часов — <b>%s</b> (%s). До встречи!'
+                                               % ((svc or {}).get('name') or 'запись', a['start']))
                         a['remind2h'] = True
                         await sb_upsert_one('appointments', a)
                     except Exception as e:

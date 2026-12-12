@@ -989,6 +989,11 @@ document.getElementById('a-save').onclick=function(){
     var cap=Math.floor(price*(+state.settings.bonusMaxPct||30)/100);
     if(bonusSpent>cap){alert('Бонусами можно закрыть не более '+(+state.settings.bonusMaxPct||30)+'% цены услуги — до '+fmtMoney(cap));return;}
   }else if(bonusSpent>price){alert('Бонусами нельзя оплатить больше цены услуги');return;}
+  var dc=byId(clientId,state.clients);
+  if(dc&&dc.bday&&bdayWindowOk(dc.bday,date)&&note.indexOf('скидка ДР')<0){
+    note=(note?note+' · ':'')+'🎂 скидка ДР −10%';
+    document.getElementById('a-note').value=note;
+  }
   var appt={id:editing.appt?editing.appt.id:uid(),date:date,start:time,dur:dur,serviceId:serviceId,price:price,status:status,note:note,clientId:clientId,bonusEarned:earned,bonusSpent:(status==='canceled'||status==='noshow')?0:bonusSpent};
   var conflict=state.appointments.some(function(x){return x.id!==appt.id&&x.status!=='canceled'&&x.status!=='noshow'&&overlaps(x,appt);});
   if(conflict&&!confirm('Это время пересекается с другой записью. Всё равно сохранить?'))return;
@@ -1087,6 +1092,18 @@ function bonusState(cid,excludeId){
   return {bal:bal,expSum:exSum,expDate:exDate};
 }
 function clientBonus(cid){return bonusState(cid).bal;}
+function bdayWindowOk(b, ds){
+  if(!b||b.length!==10||!ds||ds.length!==10)return false;
+  var bm=+b.slice(5,7),bd=+b.slice(8,10),dm=+ds.slice(5,7),dd=+ds.slice(8,10);
+  if(!(bm>=1&&bm<=12&&bd>=1&&bd<=31))return false;
+  var bN=new Date(2000,bm-1,bd),dN=new Date(2000,dm-1,dd);
+  if(isNaN(bN.getTime())||isNaN(dN.getTime()))return false;
+  if(bN.getDate()!==bd||dN.getDate()!==dd)return false;
+  var diff=Math.round((dN-bN)/86400000);
+  if(diff>180)diff-=366;
+  if(diff<-180)diff+=366;
+  return Math.abs(diff)<=3;
+}
 function bdaySoon(b){
   if(!b)return false;
   var p=b.split('-'),n=new Date(),y=n.getFullYear();

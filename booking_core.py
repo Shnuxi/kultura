@@ -171,3 +171,90 @@ def fmt_price(s):
         if p2 > p:
             return '%s–%s' % (fmt_money(p), fmt_money(p2))
     return fmt_money(p)
+
+
+def bday_iso_to_ddmmyyyy(b):
+    if not b or len(b) != 10:
+        return ''
+    return '%s.%s.%s' % (b[8:10], b[5:7], b[:4])
+
+
+def shift_ds(ds, days):
+    return (parse_ds(ds) + timedelta(days=int(days))).strftime('%Y-%m-%d')
+
+
+def phone_key(raw):
+    d = ''.join(ch for ch in str(raw or '') if ch.isdigit())
+    return d[-10:] if len(d) >= 10 else d
+
+
+def bday_window_ok(bday, ds, days=3):
+    """День рождения в окне: days дней до, сам день и days дней после
+    (год не учитывается). Даты формата 'YYYY-MM-DD'."""
+    if not bday or len(str(bday)) != 10 or not ds or len(str(ds)) != 10:
+        return False
+    try:
+        b = date(2000, int(bday[5:7]), int(bday[8:10]))
+        d = date(2000, int(ds[5:7]), int(ds[8:10]))
+    except ValueError:
+        return False
+    diff = (d - b).days
+    if diff > 180:
+        diff -= 366
+    if diff < -180:
+        diff += 366
+    return -days <= diff <= days
+
+
+def bonus_state(appts, settings, client):
+    """Точная реплика bonusState из панели: FIFO с горением.
+
+    Начисления — записи status='done' (bonusEarned) и bonusAdjust>0;
+    списания — non-canceled/noshow записи (bonusSpent) и bonusAdjust<0.
+    Дата события — дата визита/корректировки. Начисление живёт
+    bonusExpireDays дней, списания гасят старейшие доступные.
+    Возвращает {'bal', 'exp_sum', 'exp_date'}: exp_* — сколько сгорит
+    в ближайшие 30 дней и до какой даты."""
+    cid = (client or {}).get('id')
+    evts = []
+    for a in (appts or []):
+        if a.get('clientId') != cid:
+            continue
+        if a.get('status') == 'done' and (a.get('bonusEarned') or 0) > 0:
+            evts.append((0, a.get('date') or '', int(a['bonusEarned'])))
+        if a.get('status') not in ('canceled', 'noshow') and (a.get('bonusSpent') or 0) > 0:
+            evts.append((1, a.get('date') or '', int(a['bonusSpent'])))
+    for x in ((client or {}).get('bonusAdjust') or []):
+        amt = int(x.get('amount') or 0)
+        if amt:
+            evts.append((0 if amt > 0 else 1, x.get('date') or '', abs(amt)))
+    evts.sort(key=lambda e: (e[1], e[0]))
+    exp = int((settings or {}).get('bonusExpireDays') or 0)
+    now = now_ds()
+    lim = shift_ds(now, 30)
+    pool = []
+    for kind, d, amt in evts:
+        expiry = shift_ds(d, exp) if exp > 0 else None
+        if kind == 0:
+            pool.append([amt, expiry])
+        else:
+            pool = [p for p in pool if not p[1] or p[1] > d]
+            rest = amt
+            for p in pool:
+                if rest <= 0:
+                    break
+                take = min(p[0], rest)
+                p[0] -= take
+                rest -= take
+    bal = 0
+    exp_sum = 0
+    exp_date = None
+    for p in pool:
+        if p[1] and p[1] <= now:
+            continue
+        bal += p[0]
+        if p[0] > 0 and p[1] and p[1] <= lim:
+            exp_sum += p[0]
+            if not exp_date or p[1] < exp_date:
+                exp_date = p[1]
+    return {'bal': bal, 'exp_sum': exp_sum, 'exp_date': exp_date}
