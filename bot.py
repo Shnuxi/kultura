@@ -50,7 +50,7 @@ HTTP = None
 bot = None
 dp = Dispatcher(storage=MemoryStorage())
 LAST_REFRESH = 0  # время последнего успешного refresh()
-TASKS = {}  # фоновые задачи: reminders / invites / watch
+TASKS = {}  # фоновые задачи: reminders / invites / watch / keepalive
 
 
 # ---------------- Supabase ----------------
@@ -1676,6 +1676,29 @@ async def h_ticket_chat(m: Message):
     await m.answer('🛟 Передано поддержке (чат №%d).' % ticket_num(t))
 
 
+# ---------------- самопинг (Patch v1.1.8) ----------------
+
+
+KEEPALIVE_INTERVAL = 600  # секунды между самопингом
+
+
+async def keep_alive_loop(interval: float = KEEPALIVE_INTERVAL):
+    """Раз в interval секунд дёргает собственный URL, чтобы Render Free не усыплял сервис.
+    Важно: если инстанс уже уснул, спящий процесс себя пинговать не может — это
+    страховка, а не замена внешнего пингера (cron-job.org / UptimeRobot)."""
+    url = (os.environ.get('RENDER_EXTERNAL_URL') or os.environ.get('SERVICE_URL') or '').rstrip('/')
+    if not url:
+        log.info('самопинг выключен: RENDER_EXTERNAL_URL/SERVICE_URL не заданы (не на Render?)')
+        return
+    while True:
+        try:
+            async with HTTP.get(url + '/') as resp:
+                log.info('самопинг: %s -> %s', url, resp.status)
+        except Exception as e:
+            log.warning('самопинг не прошёл: %r', e)
+        await asyncio.sleep(interval)
+
+
 # ---------------- запуск ----------------
 
 
@@ -1696,6 +1719,7 @@ async def main():
         'reminders': asyncio.create_task(reminders_loop()),
         'invites': asyncio.create_task(invites_loop()),
         'watch': asyncio.create_task(appts_watch_loop()),
+        'keepalive': asyncio.create_task(keep_alive_loop()),
     }
     try:
         uname = (await bot.get_me()).username
