@@ -248,6 +248,61 @@ async def notify_fail(source, err):
     await send_support(txt)
 
 
+# ---------------- чаты поддержки (v18) ----------------
+
+async def tickets_rows():
+    try:
+        return await sb_get('support_tickets')
+    except Exception as e:
+        log.warning('support_tickets недоступна (%s) — работаем без тикетов', e)
+        return None
+
+
+def ticket_num(t):
+    return int(t.get('n') or 1)
+
+
+async def get_open_ticket(client_id):
+    rows = await tickets_rows()
+    if rows is None:
+        return None
+    open_ = [r for r in rows if r.get('client_id') == client_id and r.get('status') == 'open']
+    if not open_:
+        return None
+    return max(open_, key=ticket_num)
+
+
+async def open_ticket(client_id):
+    """Открыть новый чат поддержки или вернуть текущий. (ticket, created) или (None, False)."""
+    rows = await tickets_rows()
+    if rows is None:
+        return None, False
+    open_ = [r for r in rows if r.get('client_id') == client_id and r.get('status') == 'open']
+    if open_:
+        return max(open_, key=ticket_num), False
+    n = max([ticket_num(r) for r in rows], default=0) + 1
+    t = {'id': uid(), 'n': n, 'client_id': client_id, 'status': 'open',
+         'created_at': bc.now_ds(), 'updated_at': bc.now_ds()}
+    try:
+        await sb_upsert_one('support_tickets', t)
+    except Exception as e:
+        log.warning('не удалось создать тикет: %s', e)
+        return None, False
+    return t, True
+
+
+async def close_ticket(t):
+    t['status'] = 'closed'
+    t['closed_at'] = bc.now_ds()
+    t['updated_at'] = bc.now_ds()
+    await sb_upsert_one('support_tickets', t)
+
+
+def open_tickets_sorted(rows):
+    return sorted([r for r in rows if r.get('status') == 'open'],
+                  key=lambda r: (r.get('updated_at') or r.get('created_at') or '', ticket_num(r)))
+
+
 def photo_bytes(data_url):
     try:
         if data_url and ',' in data_url:
@@ -832,9 +887,13 @@ async def h_tech(m: Message, state: FSMContext):
     SUPPORT_LAST['client'] = m.chat.id
     SUPPORT_LAST['time'] = time.time()
     uname = ('@%s' % m.from_user.username) if m.from_user.username else 'без username'
-    body = ('🛟 Вопрос от клиента\nИмя: %s\nТелефон: %s\nTelegram: %s (id %s)\n\n%s'
-            % ((cl or {}).get('name') or m.from_user.full_name, (cl or {}).get('phone') or '—',
+    ticket, created = await open_ticket(m.chat.id)
+    label = ('Чат №%d' % ticket_num(ticket)) if ticket else ''
+    head = ('🛟 %s · запрос от клиента' % label) if label else '🛟 Вопрос от клиента'
+    body = ('%s\nИмя: %s\nТелефон: %s\nTelegram: %s (id %s)\n\n%s'
+            % (head, (cl or {}).get('name') or m.from_user.full_name, (cl or {}).get('phone') or '—',
                uname, m.chat.id, text))
+    body += '\n(новый чат)' if created else '\n(продолжение чата)'
     if SUPPORT_CHAT_ID:
         try:
             await bot.send_message(SUPPORT_CHAT_ID, body)
@@ -844,7 +903,14 @@ async def h_tech(m: Message, state: FSMContext):
             await send_admin(body + '\n(дубль: поддержка недоступна)')
     else:
         await send_admin(body + '\n(поддержка не настроена — запрос пойдёт админу)')
-    await m.answer('🛟 Запрос отправлен. Поддержка свяжется с Вами в ближайшее время.', reply_markup=main_menu())
+    if ticket and created:
+        reply = ('🛟 Чат №%d открыт — запрос отправлен.\nПока чат открыт, можете писать сюда обычными сообщениями — всё дойдёт до поддержки. Когда вопрос решим, чат закроем.'
+                 % ticket_num(ticket))
+    elif ticket:
+        reply = ('🛟 Запрос отправлен в чат №%d. Поддержка свяжется с Вами в ближайшее время.' % ticket_num(ticket))
+    else:
+        reply = '🛟 Запрос отправлен. Поддержка свяжется с Вами в ближайшее время.'
+    await m.answer(reply, reply_markup=main_menu())
 
 
 @dp.callback_query(F.data.startswith('cat:'))
@@ -1471,6 +1537,106 @@ async def start_http():
     log.info('health-check на порту %d', port)
 
 
+# ---------------- поддержка: чаты (v18) ----------------
+
+@dp.message(Command('done'))
+async def cmd_done(m: Message):
+    if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
+        return
+    arg = (m.text or '').split()
+    num = int(arg[1]) if len(arg) > 1 and arg[1].isdigit() else None
+    rows = await tickets_rows()
+    if rows is None:
+        await m.answer('❌ Таблица чатов недоступна — нужна таблица support_tickets в Supabase (SQL в моём ответе).')
+        return
+    open_t = open_tickets_sorted(rows)
+    if not open_t:
+        await m.answer('🛟 Открытых чатов нет — закрывать нечего.')
+        return
+    if num is not None:
+        t = next((r for r in open_t if ticket_num(r) == num), None)
+        if t is None:
+            await m.answer('🛟 Открытого чата №%d нет. Список: /tickets' % num)
+            return
+    else:
+        t = open_t[-1]
+    await close_ticket(t)
+    try:
+        await bot.send_message(t['client_id'], '🛟 Вопрос решён — чат №%d закрыт.\nЕсли понадобится помощь — снова нажми 🛟 Техподдержка.' % ticket_num(t))
+    except Exception as e:
+        log.warning('не удалось уведомить клиента о закрытии: %s', e)
+        await m.answer('⚠️ Тикет закрыт, но клиент не уведомлён: %s' % e)
+        return
+    await m.answer('✅ Чат №%d закрыт, клиент уведомлён.' % ticket_num(t))
+
+
+@dp.message(Command('close'))
+async def cmd_close(m: Message):
+    await cmd_done(m)
+
+
+@dp.message(Command('tickets'))
+async def cmd_tickets(m: Message):
+    if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
+        return
+    rows = await tickets_rows()
+    if rows is None:
+        await m.answer('❌ Таблица чатов недоступна — нужна таблица support_tickets в Supabase.')
+        return
+    open_t = open_tickets_sorted(rows)
+    if not open_t:
+        await m.answer('🛟 Открытых чатов нет. Новые появляются, когда клиент пишет в поддержку.')
+        return
+    lines = ['🛟 Открытые чаты:']
+    for t in open_t:
+        cl = find_client_by_tg(t.get('client_id'))
+        lines.append('№%d — %s, tg id %s, открыт %s' % (ticket_num(t), (cl or {}).get('name') or 'клиент', t.get('client_id'), t.get('created_at') or '?'))
+    lines.append('Закрыть: /done [номер] — без номера закроет последний активный.')
+    await m.answer('\n'.join(lines))
+
+
+@dp.message(Command('helpsup', ignore_case=True))
+async def cmd_helpsup(m: Message):
+    if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
+        return
+    await m.answer('🛟 Команды поддержки:\n'
+                   '/diag — самодиагностика бота и базы\n'
+                   '/tickets — открытые чаты с клиентами\n'
+                   '/done [номер] — закрыть чат (без номера — последний активный); /close — синоним\n'
+                   '/check — кандидаты на возвращение, с кнопками отправки\n'
+                   '/id — узнать chat id\n'
+                   '/helpsup — этот список\n\n'
+                   'Ответ клиенту: напиши обычным текстом в этом чате — уйдёт в его открытый чат поддержки.')
+
+
+@dp.message()
+async def h_ticket_chat(m: Message):
+    """Пока у клиента открыт чат поддержки, его обычный текст уходит в поддержку."""
+    if m.chat.id == SUPPORT_CHAT_ID:
+        return
+    text = (m.text or '').strip()
+    if not text or text.startswith('/'):
+        return
+    t = await get_open_ticket(m.chat.id)
+    if not t:
+        return
+    SUPPORT_LAST['client'] = m.chat.id
+    SUPPORT_LAST['time'] = time.time()
+    cl = find_client_by_tg(m.chat.id)
+    body = ('🛟 Чат №%d · клиент пишет\nИмя: %s\nTelegram: id %s\n\n%s'
+            % (ticket_num(t), (cl or {}).get('name') or 'клиент', m.chat.id, text))
+    if SUPPORT_CHAT_ID:
+        try:
+            await bot.send_message(SUPPORT_CHAT_ID, body)
+        except Exception as e:
+            log.warning('не удалось переслать в поддержку: %s', e)
+            await notify_fail('support', e)
+            await send_admin(body + '\n(дубль: поддержка недоступна)')
+    else:
+        await send_admin(body + '\n(поддержка не настроена — запрос пойдёт админу)')
+    await m.answer('🛟 Передано поддержке (чат №%d).' % ticket_num(t))
+
+
 # ---------------- запуск ----------------
 @dp.message(F.chat.id == SUPPORT_CHAT_ID)
 async def h_support_reply(m: Message):
@@ -1481,12 +1647,31 @@ async def h_support_reply(m: Message):
         return
     if text.startswith('/'):
         return
-    cid = SUPPORT_LAST.get('client')
+    rows = await tickets_rows()
+    cid = None
+    label = ''
+    if rows is not None:
+        open_t = open_tickets_sorted(rows)
+        if open_t:
+            t2 = open_t[-1]
+            cid = t2.get('client_id')
+            label = '№%d' % ticket_num(t2)
+            if len(open_t) > 1:
+                await m.answer('🛟 Открытых чатов несколько — отвечаю последнему активному (%s). Список: /tickets' % label)
+            t2['updated_at'] = bc.now_ds()
+            try:
+                await sb_upsert_one('support_tickets', t2)
+            except Exception as e:
+                log.warning('не удалось обновить тикет: %s', e)
+    if cid is None:
+        cid = SUPPORT_LAST.get('client')
     if not cid:
-        await m.answer('🛟 Активных запросов сейчас нет — сообщение не переслано.')
+        await m.answer('🛟 Активных чатов сейчас нет — сообщение не переслано.')
         return
     await bot.send_message(cid, '🛟 Ответ поддержки:\n%s' % text, parse_mode=None)
-    await m.answer('✅ Ответ отправлен клиенту.')
+    SUPPORT_LAST['client'] = cid
+    SUPPORT_LAST['time'] = time.time()
+    await m.answer('✅ Ответ отправлен клиенту%s.' % ((' (%s)' % label) if label else ''))
 
 
 async def main():
@@ -1516,7 +1701,7 @@ async def main():
             sup_note = 'настроена'
         else:
             sup_note = 'НЕ настроена (запросы пойдут сюда)'
-        start_msg = ('🟢 Бот запущен · @%s · v17\nПоддержка: %s · Дозор записей: активен'
+        start_msg = ('🟢 Бот запущен · @%s · v18\nПоддержка: %s · Дозор записей: активен'
                      % (uname, sup_note))
         await send_admin(start_msg)
         if SUPPORT_CHAT_ID and SUPPORT_CHAT_ID != ADMIN_CHAT_ID:
