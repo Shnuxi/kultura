@@ -1609,38 +1609,12 @@ async def cmd_helpsup(m: Message):
                    'Ответ клиенту: напиши обычным текстом в этом чате — уйдёт в его открытый чат поддержки.')
 
 
-@dp.message()
-async def h_ticket_chat(m: Message):
-    """Пока у клиента открыт чат поддержки, его обычный текст уходит в поддержку."""
-    if m.chat.id == SUPPORT_CHAT_ID:
-        return
-    text = (m.text or '').strip()
-    if not text or text.startswith('/'):
-        return
-    t = await get_open_ticket(m.chat.id)
-    if not t:
-        return
-    SUPPORT_LAST['client'] = m.chat.id
-    SUPPORT_LAST['time'] = time.time()
-    cl = find_client_by_tg(m.chat.id)
-    body = ('🛟 Чат №%d · клиент пишет\nИмя: %s\nTelegram: id %s\n\n%s'
-            % (ticket_num(t), (cl or {}).get('name') or 'клиент', m.chat.id, text))
-    if SUPPORT_CHAT_ID:
-        try:
-            await bot.send_message(SUPPORT_CHAT_ID, body)
-        except Exception as e:
-            log.warning('не удалось переслать в поддержку: %s', e)
-            await notify_fail('support', e)
-            await send_admin(body + '\n(дубль: поддержка недоступна)')
-    else:
-        await send_admin(body + '\n(поддержка не настроена — запрос пойдёт админу)')
-    await m.answer('🛟 Передано поддержке (чат №%d).' % ticket_num(t))
-
-
-# ---------------- запуск ----------------
 @dp.message(F.chat.id == SUPPORT_CHAT_ID)
 async def h_support_reply(m: Message):
-    """Ответ поддержки: обычное сообщение из чата поддержки пересылаем клиенту."""
+    """Ответ поддержки: обычное сообщение из чата поддержки пересылаем клиенту.
+
+    Стоит до h_ticket_chat: перехватывает тексты поддержки раньше клиентского хендлера.
+    """
     text = (m.text or '').strip()
     if not text:
         await m.answer('🛟 Переслать клиенту можно только текстом.')
@@ -1672,6 +1646,37 @@ async def h_support_reply(m: Message):
     SUPPORT_LAST['client'] = cid
     SUPPORT_LAST['time'] = time.time()
     await m.answer('✅ Ответ отправлен клиенту%s.' % ((' (%s)' % label) if label else ''))
+
+
+@dp.message()
+async def h_ticket_chat(m: Message):
+    """Пока у клиента открыт чат поддержки, его обычный текст уходит в поддержку."""
+    if m.chat.id == SUPPORT_CHAT_ID:
+        return
+    text = (m.text or '').strip()
+    if not text or text.startswith('/'):
+        return
+    t = await get_open_ticket(m.chat.id)
+    if not t:
+        return
+    SUPPORT_LAST['client'] = m.chat.id
+    SUPPORT_LAST['time'] = time.time()
+    cl = find_client_by_tg(m.chat.id)
+    body = ('🛟 Чат №%d · клиент пишет\nИмя: %s\nTelegram: id %s\n\n%s'
+            % (ticket_num(t), (cl or {}).get('name') or 'клиент', m.chat.id, text))
+    if SUPPORT_CHAT_ID:
+        try:
+            await bot.send_message(SUPPORT_CHAT_ID, body)
+        except Exception as e:
+            log.warning('не удалось переслать в поддержку: %s', e)
+            await notify_fail('support', e)
+            await send_admin(body + '\n(дубль: поддержка недоступна)')
+    else:
+        await send_admin(body + '\n(поддержка не настроена — запрос пойдёт админу)')
+    await m.answer('🛟 Передано поддержке (чат №%d).' % ticket_num(t))
+
+
+# ---------------- запуск ----------------
 
 
 async def main():
