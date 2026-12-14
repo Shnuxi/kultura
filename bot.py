@@ -11,6 +11,7 @@
 """
 import asyncio
 import base64
+import copy
 import logging
 import os
 import random
@@ -1006,7 +1007,6 @@ async def cb_go(c: CallbackQuery):
                                reply_markup=main_menu())
 
 
-@dp.callback_query(F.data.startswith('ok:'))
 def bonus_max_pct():
     """Доля цены, которую можно закрыть бонусами за визит, % — из настройки
     «максимум списания» (bonusMaxPct); нет настройки — 15%."""
@@ -1021,6 +1021,7 @@ def bonus_max_spend(price, bal):
     return max(0, min(int(bal or 0), price, price * bonus_max_pct() // 100))
 
 
+@dp.callback_query(F.data.startswith('ok:'))
 async def cb_ok(c: CallbackQuery):
     await c.answer()
     appt_id = c.data.split(':', 1)[1]
@@ -1305,6 +1306,543 @@ async def invites_loop():
         await asyncio.sleep(1800)
 
 
+# ---------------- самопроверка цепочек (Patch v1.1.8) ----------------
+
+SELFTEST_INTERVAL = 600  # автопрогон каждые 10 минут (просили 5–15, взял середину)
+SELFTEST_LAST_TS = 0
+SELFTEST_LAST_OK = True
+SELFTEST_LAST_REPORT = []  # [(название цепочки, ok, деталь)]
+
+# тестовые chat_id — отличимы от реальных, перехватчик копит только их
+ST_CHAT_A = 999001
+ST_CHAT_B = 999002
+ST_CHAT_C = 999003
+
+
+class _STChat:
+    def __init__(self, chat_id):
+        self.id = chat_id
+
+
+class _STUser:
+    def __init__(self, uid, first='Тест', username=None):
+        self.id = uid
+        self.first_name = first
+        self.username = username
+
+    @property
+    def full_name(self):
+        return self.first_name
+
+
+class _STMessage:
+    """Подстава вместо Message: answer копит текст в журнал, наружу ничего не уходит."""
+    def __init__(self, chat_id, text, inbox, from_user=None, contact=None):
+        self.chat = _STChat(chat_id)
+        self.text = text
+        self.contact = contact
+        self.from_user = from_user or _STUser(chat_id)
+        self._inbox = inbox
+
+    async def answer(self, text=None, **kw):
+        self._inbox.append((self.chat.id, text))
+
+    async def edit_reply_markup(self, **kw):
+        pass
+
+
+class _STCallback:
+    """Подстава вместо CallbackQuery: answer копится, message.answer копится."""
+    def __init__(self, chat_id, data, inbox):
+        self.from_user = _STUser(chat_id)
+        self.data = data
+        self._inbox = inbox
+        self.message = _STMessage(chat_id, None, inbox, self.from_user)
+
+    async def answer(self, text=None, show_alert=False):
+        if text:
+            self._inbox.append((self.from_user.id, '[%s]' % text))
+
+
+class _STFSM:
+    def __init__(self):
+        self.state = None
+        self._data = {}
+
+    async def set_state(self, st):
+        self.state = st
+
+    async def update_data(self, **kw):
+        self._data.update(kw)
+
+    async def get_data(self):
+        return dict(self._data)
+
+    async def clear(self):
+        self.state = None
+        self._data.clear()
+
+
+class _SelfTestBot:
+    """Заменяет bot на время прогона: сообщения на тестовые chat_id копятся,
+    сообщения на реальные chat_id проходят сквозь — живые клиенты ничего не теряют."""
+    def __init__(self, real_bot, inbox):
+        self.real = real_bot
+        self.inbox = inbox
+
+    async def send_message(self, chat_id, text, **kw):
+        if chat_id in (ST_CHAT_A, ST_CHAT_B, ST_CHAT_C):
+            self.inbox.append((chat_id, text))
+            return True
+        if self.real is not None:
+            return await self.real.send_message(chat_id, text, **kw)
+        return True
+
+    async def send_photo(self, chat_id, photo, **kw):
+        if chat_id in (ST_CHAT_A, ST_CHAT_B, ST_CHAT_C):
+            self.inbox.append((chat_id, '[фото]'))
+            return True
+        if self.real is not None:
+            return await self.real.send_photo(chat_id, photo, **kw)
+        return True
+
+    async def send_animation(self, chat_id, animation, **kw):
+        if chat_id in (ST_CHAT_A, ST_CHAT_B, ST_CHAT_C):
+            self.inbox.append((chat_id, '[анимация]'))
+            return True
+        if self.real is not None:
+            return await self.real.send_animation(chat_id, animation, **kw)
+        return True
+
+
+@dp.message(Command('selftest'))
+async def cmd_selftest(m: Message):
+    if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
+        return
+    await m.answer('🔬 Запускаю самопроверку всех цепочек — отчёт будет здесь, уведомлений клиентам не будет.')
+    try:
+        ok_all, rep, secs = await run_selftest()
+        lines = ['🔬 Самопроверка цепочек (%.1f с):' % secs]
+        for name, okc, detail in rep:
+            lines.append('%s %s — %s' % ('✅' if okc else '❌', name, detail))
+        lines.append('Все цепочки в порядке. ✨' if ok_all else 'Есть сбои — смотри строки с ❌ выше.')
+        await m.answer('\n'.join(lines))
+    except Exception as e:
+        log.warning('самопроверка не прошла целиком: %r', e)
+        await notify_fail('selftest', e)
+        await m.answer('❌ Самопроверка упала целиком: %s: %s' % (type(e).__name__, str(e)[:160]))
+
+
+def _st_static_handlers():
+    """Статическая проверка: все декораторы над async def; каждая кнопка имеет обработчик;
+    у каждого FSM-состояния есть обработчик. Читает собственный исходник bot.py."""
+    try:
+        src = open(os.path.abspath(__file__), encoding='utf-8').read()
+    except OSError as e:
+        return ['исходник bot.py не читается: %r' % e]
+    lines = src.split('\n')
+    problems = []
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith('@dp.'):
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            if j >= len(lines) or not lines[j].strip().startswith('async def'):
+                problems.append('декоратор %s не над async def (строка %d)' % (s[:40], i + 1))
+    cbs = set()
+    for line in lines:
+        for mt in re.finditer(r"callback_data='([^']*)'", line):
+            val = mt.group(1)
+            if re.fullmatch(r'[a-z0-9_:%.\-]+', val):
+                cbs.add(val)
+    handlers = set()
+    for line in lines:
+        mt = re.search(r"F\.data == '([^']+)'", line)
+        if mt:
+            handlers.add(mt.group(1))
+        mt = re.search(r"F\.data\.startswith\('([^']+)'\)", line)
+        if mt:
+            handlers.add(mt.group(1))
+    for cb in cbs:
+        covered = cb in handlers or any(cb.startswith(h) for h in handlers)
+        if not covered:
+            problems.append('callback «%s» без обработчика' % cb)
+    for state_name in ('contact', 'name', 'phone', 'bday', 'promo', 'tech', 'spend'):
+        if '@dp.message(Book.%s)' % state_name not in src:
+            problems.append('состояние Book.%s без обработчика' % state_name)
+    return problems
+
+
+def _st_first_service(st):
+    """Первая доступная услуга и её категория — так самотест ходит только по реальным данным."""
+    for cat in cats_present():
+        main, subs = group_services(cat)
+        if main:
+            return cat, main[0]
+        for sub, items in subs.items():
+            if items:
+                return cat, items[0]
+    return None, None
+
+
+def _st_client(st, chat_id, name):
+    cl = next((c for c in st['clients'] if c.get('tg') == chat_id), None)
+    if cl is None:
+        cl = {'id': 'st-cl-%s' % chat_id, 'name': name, 'phone': '8985011%04d' % (chat_id % 10000),
+              'note': '', 'tg': chat_id, 'inv': {}}
+        st['clients'].append(cl)
+    return cl
+
+
+async def _chain_registry(st, ctx):
+    """Реестр: все кнопки покрыты обработчиками, FSM-состояния описаны, декораторы на месте."""
+    problems = _st_static_handlers()
+    if problems:
+        return False, '; '.join(problems[:3])
+    return True, 'кнопки, состояния и обработчики согласованы'
+
+
+async def _chain_booking(st, ctx):
+    """Полный флоу записи: меню -> услуга -> день -> время -> запись -> данные.
+    Проверяется и создание, и уведомление клиенту, и уведомление админу."""
+    inbox = ctx['inbox']
+    cat, svc = _st_first_service(st)
+    if not svc:
+        return False, 'в базе нет ни одной услуги — записаться некуда'
+    days = bc.working_days(st['settings'], 14)
+    ds, slots = None, []
+    for d in days:
+        sl = bc.slots_for_day(st['settings'], d, st['appointments'], int(svc.get('dur') or 30))
+        if sl:
+            ds, slots = d, sl
+            break
+    if not slots:
+        return False, 'не нашлось ни одного свободного окна на 14 дней'
+    t = slots[0][0]
+
+    fsm = _STFSM()
+    await cb_book(_STCallback(ST_CHAT_A, 'book', inbox), fsm)
+    if fsm.state is not Book.contact:
+        return False, 'после «Записаться» для нового клиента должен открываться ввод контакта'
+    m = _STMessage(ST_CHAT_A, 'Мария Тестовая', inbox)
+    await h_contact(m, fsm)
+    if fsm.state is not Book.phone:
+        return False, 'после имени должен запрашиваться телефон'
+    m.text = '89850119396'
+    await h_phone(m, fsm)
+    if fsm.state is not None:
+        return False, 'после телефона FSM должен сбрасываться'
+    await cb_cat(_STCallback(ST_CHAT_A, 'cat:' + cat_code(cat), inbox))
+    await cb_svc(_STCallback(ST_CHAT_A, 'svc:' + svc['id'], inbox))
+    await cb_day(_STCallback(ST_CHAT_A, 'day:' + ds, inbox))
+    await cb_time(_STCallback(ST_CHAT_A, 'time:%s:%s' % (ds, t), inbox))
+    texts = [x for _, x in inbox]
+    if not any('Проверьте детали' in x for x in texts):
+        return False, 'перед записью не показана сводка'
+    await cb_go(_STCallback(ST_CHAT_A, 'go', inbox))
+    mine = [a for a in st['appointments'] if a.get('tg') == ST_CHAT_A]
+    if len(mine) != 1:
+        return False, 'запись не создалась (записей в тесте: %d)' % len(mine)
+    texts = [x for _, x in inbox]
+    if not any('Готово! Запись создана' in x for x in texts):
+        return False, 'клиенту не отправлено уведомление о записи'
+    if not any('Новая запись (бот)' in x for x in ctx['admins']):
+        return False, 'админ не получил уведомление о записи'
+    return True, '«%s», %s %s → запись создана, уведомления доставлены (в журнал)' % (svc.get('name') or '?', bc.fmt_day(ds), t)
+
+
+async def _chain_repeat_client(st, ctx):
+    """Повторный клиент: после контакта сразу выбор услуги, без повторного ввода данных."""
+    _st_client(st, ST_CHAT_B, 'Пётр Тестовый')
+    inbox = ctx['inbox']
+    cb = _STCallback(ST_CHAT_B, 'book', inbox)
+    fsm = _STFSM()
+    await cb_book(cb, fsm)
+    texts = [x for _, x in inbox]
+    if not any(('Что будем делать' in x or 'выбираем услугу' in x) for x in texts):
+        return False, 'повторному клиенту не показан выбор услуг'
+    if fsm.state is not None:
+        return False, 'для знакомого клиента FSM не должен открываться'
+    return True, 'повторный клиент сразу попадает на выбор услуг'
+
+
+async def _chain_confirm(st, ctx):
+    """Подтверждение записи: статус confirmed, клиенту сообщение, кнопки исчезают."""
+    cl = _st_client(st, ST_CHAT_B, 'Пётр Тестовый')
+    _, svc = _st_first_service(st)
+    inbox = ctx['inbox']
+    a = {'id': 'st-c1', 'date': bc.shift_ds(bc.now_ds(), 2), 'start': '11:00', 'dur': 30,
+         'serviceId': svc['id'] if svc else 'x', 'price': 1000, 'status': 'new', 'note': '',
+         'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0, 'source': 'bot',
+         'tg': ST_CHAT_B, 'remind2h': False, 'notified': True}
+    st['appointments'].append(a)
+    await cb_ok(_STCallback(ST_CHAT_B, 'ok:' + a['id'], inbox))
+    if a['status'] != 'confirmed':
+        return False, 'статус не перешёл в «confirmed»'
+    texts = [x for _, x in inbox]
+    if not any('Запись подтверждена' in x for x in texts):
+        return False, 'клиенту не отправлено подтверждение'
+    return True, 'запись подтверждена, клиент уведомлён'
+
+
+async def _chain_cancel(st, ctx):
+    """Отмена записи: статус canceled, клиенту сообщение, админу уведомление."""
+    cl = _st_client(st, ST_CHAT_B, 'Пётр Тестовый')
+    _, svc = _st_first_service(st)
+    inbox = ctx['inbox']
+    a = {'id': 'st-c2', 'date': bc.shift_ds(bc.now_ds(), 3), 'start': '12:00', 'dur': 30,
+         'serviceId': svc['id'] if svc else 'x', 'price': 1000, 'status': 'confirmed', 'note': '',
+         'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0, 'source': 'bot',
+         'tg': ST_CHAT_B, 'remind2h': False, 'notified': True}
+    st['appointments'].append(a)
+    await cb_no(_STCallback(ST_CHAT_B, 'no:' + a['id'], inbox))
+    if a['status'] != 'canceled':
+        return False, 'статус не перешёл в «canceled»'
+    texts = [x for _, x in inbox]
+    if not any('Запись отменена' in x for x in texts):
+        return False, 'клиенту не отправлено сообщение об отмене'
+    if not any('отменил запись' in x for x in ctx['admins']):
+        return False, 'админ не получил уведомление об отмене'
+    return True, 'отмена работает, уведомления доставлены'
+
+
+async def _chain_cancel_via_mine(st, ctx):
+    """Отмена из «Моих записей»: список записей -> подтверждение отмены."""
+    cl = _st_client(st, ST_CHAT_B, 'Пётр Тестовый')
+    _, svc = _st_first_service(st)
+    inbox = ctx['inbox']
+    a = {'id': 'st-c3', 'date': bc.shift_ds(bc.now_ds(), 4), 'start': '13:00', 'dur': 30,
+         'serviceId': svc['id'] if svc else 'x', 'price': 1000, 'status': 'confirmed', 'note': '',
+         'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0, 'source': 'bot',
+         'tg': ST_CHAT_B, 'remind2h': False, 'notified': True}
+    st['appointments'].append(a)
+    await cb_mine(_STCallback(ST_CHAT_B, 'mine', inbox))
+    texts = [x for _, x in inbox]
+    if not any('Ваши записи' in x for x in texts):
+        return False, '«Мои записи» не показывает запись'
+    await cb_rc(_STCallback(ST_CHAT_B, 'rc:' + a['id'], inbox))
+    if not any('Отменяем' in x for x in [x for _, x in inbox]):
+        return False, 'не спрашивается подтверждение отмены'
+    await cb_rc2(_STCallback(ST_CHAT_B, 'rc2:' + a['id'], inbox))
+    if a['status'] != 'canceled':
+        return False, 'отмена из «Моих записей» не сработала'
+    return True, 'список записей и отмена через него работают'
+
+
+async def _chain_bonus_spend(st, ctx):
+    """Списание бонусов: начисление -> лимит 15% -> списание точно по лимиту."""
+    cl = _st_client(st, ST_CHAT_B, 'Пётр Тестовый')
+    _, svc = _st_first_service(st)
+    inbox = ctx['inbox']
+    a = {'id': 'st-b1', 'date': bc.shift_ds(bc.now_ds(), -40), 'start': '14:00', 'dur': 30,
+         'serviceId': svc['id'] if svc else 'x', 'price': 1000, 'status': 'done', 'note': '',
+         'clientId': cl['id'], 'bonusEarned': 1000, 'bonusSpent': 0, 'source': 'bot',
+         'tg': ST_CHAT_B, 'remind2h': False, 'notified': True}
+    st['appointments'].append(a)
+    bal = bc.bonus_state(st['appointments'], st['settings'], cl)['bal']
+    if bal <= 0:
+        return False, 'начисление бонусов не видно (баланс %s)' % bc.fmt_money(bal)
+    a2 = {'id': 'st-b2', 'date': bc.shift_ds(bc.now_ds(), 5), 'start': '15:00', 'dur': 30,
+          'serviceId': svc['id'] if svc else 'x', 'price': 1000, 'status': 'confirmed', 'note': '',
+          'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0, 'source': 'bot',
+          'tg': ST_CHAT_B, 'remind2h': False, 'notified': True}
+    st['appointments'].append(a2)
+    await do_spend(ST_CHAT_B, 'st-b2', 500)
+    if a2['bonusSpent'] != 150 or a2['price'] != 850:
+        return False, 'лимит не применился (списано %s, к оплате %s)' % (a2['bonusSpent'], a2['price'])
+    texts = [x for _, x in inbox]
+    if not any('Списано' in x for x in texts):
+        return False, 'клиенту не отправлено подтверждение списания'
+    m = _STMessage(ST_CHAT_B, '500', inbox)
+    fsm = _STFSM()
+    fsm._data = {'spend_id': 'st-b3'}
+    st['appointments'].append({'id': 'st-b3', 'date': bc.shift_ds(bc.now_ds(), 6), 'start': '16:00',
+                               'dur': 30, 'serviceId': svc['id'] if svc else 'x', 'price': 1000,
+                               'status': 'confirmed', 'note': '', 'clientId': cl['id'],
+                               'bonusEarned': 0, 'bonusSpent': 0, 'source': 'bot', 'tg': ST_CHAT_B,
+                               'remind2h': False, 'notified': True})
+    n0 = len(inbox)
+    await h_spend(m, fsm)
+    fresh = [x for _, x in inbox[n0:]]
+    if any('Списано' in (x or '') for x in fresh):
+        return False, 'ручная сумма прошла выше лимита'
+    if not any('не больше' in (x or '') for x in fresh):
+        return False, 'нет отказа при превышении лимита'
+    return True, 'баланс %s, списано 150 из 1000 (лимит 15%%), ручная сумма защищена' % bc.fmt_money(bal)
+
+
+async def _chain_reminders(st, ctx):
+    """Напоминания: завтрашняя запись попадает в список повторного подтверждения."""
+    cl = _st_client(st, ST_CHAT_B, 'Пётр Тестовый')
+    _, svc = _st_first_service(st)
+    a = {'id': 'st-r1', 'date': bc.shift_ds(bc.now_ds(), 1), 'start': '17:00', 'dur': 30,
+         'serviceId': svc['id'] if svc else 'x', 'price': 1000, 'status': 'new', 'note': '',
+         'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0, 'source': 'bot',
+         'tg': ST_CHAT_B, 'remind2h': False, 'notified': True}
+    st['appointments'].append(a)
+    if a not in remind1d_list(bc.shift_ds(bc.now_ds(), 1)):
+        return False, 'завтрашняя запись не попала в напоминание-сутки'
+    return True, 'напоминание-сутки видит новую запись'
+
+
+async def _chain_invite(st, ctx):
+    """Возвращение клиентов: давний визит попадает в кандидатов на приглашение."""
+    cl = _st_client(st, ST_CHAT_C, 'Анна Тестовая')
+    cat = _st_first_service(st)[0] or 'brows'
+    if cat not in CAT_INV_DAYS:
+        cat = next((c for c in cats_present() if c in CAT_INV_DAYS), 'brows')
+    _, svc = _st_first_service(st)
+    a = {'id': 'st-i1', 'date': bc.shift_ds(bc.now_ds(), -60), 'start': '10:00', 'dur': 30,
+         'serviceId': svc['id'] if svc else 'x', 'price': 1000, 'status': 'done', 'note': '',
+         'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0, 'source': 'bot',
+         'tg': ST_CHAT_B, 'remind2h': False, 'notified': True}
+    st['appointments'].append(a)
+    found = [x for x in invite_candidates() if x[0].get('id') == cl['id'] and x[1] == cat]
+    if not found:
+        return False, 'давний клиент не попадает в кандидатов на приглашение'
+    return True, 'кандидат найден: %s, прошло %d дн. (норма %d)' % (cat, found[0][2], CAT_INV_DAYS.get(cat, 0))
+
+
+async def _chain_support(st, ctx):
+    """Техподдержка: вопрос клиента уходит в чат поддержки (в журнал), клиенту — ответ."""
+    _st_client(st, ST_CHAT_B, 'Пётр Тестовый')
+    inbox = ctx['inbox']
+    m = _STMessage(ST_CHAT_B, 'Тестовое сообщение в поддержку', inbox, _STUser(ST_CHAT_B, 'Пётр', 'tester'))
+    fsm = _STFSM()
+    await h_tech(m, fsm)
+    sent_to_support = any(x and ('запрос от клиента' in x or 'Вопрос от клиента' in x)
+                          for _, x in inbox if x)
+    replied = any('Чат' in (x or '') or 'отправлен' in (x or '') for _, x in inbox)
+    if not sent_to_support:
+        return False, 'запрос поддержки не дошёл до чата поддержки'
+    if not replied:
+        return False, 'клиент не получил ответ о доставке запроса'
+    return True, 'запрос ушёл в поддержку (в журнал), клиенту дан ответ'
+
+
+async def _chain_bad_input(st, ctx):
+    """Защита от поломок: несуществующие записи и мусорный ввод не роняют бот."""
+    inbox = ctx['inbox']
+    before = len(inbox)
+    await cb_ok(_STCallback(ST_CHAT_B, 'ok:нет-такой', inbox))
+    await cb_spend(_STCallback(ST_CHAT_B, 'sp:нет-такой', inbox))
+    m = _STMessage(ST_CHAT_B, 'не телефон вообще', inbox)
+    fsm = _STFSM()
+    fsm.state = Book.phone
+    await h_phone(m, fsm)
+    alerts = [x for _, x in inbox[before:] if x and ('Запись не найдена' in x or 'Не похоже на телефон' in x)]
+    if len(alerts) < 2:
+        return False, 'нет понятного отказа на неверный ввод (ответов: %d)' % len(alerts)
+    return True, 'неверный ввод обрабатывается без падений'
+
+
+async def _chain_live_data(st, ctx):
+    """Живая база: услуги и настройки загружены, дни для записи вычисляются."""
+    real_state = ctx.get('real_state') or STATE
+    if not (real_state.get('services') or []):
+        return False, 'в живой базе нет услуг'
+    if real_state.get('settings') in (None, {}, []) and not real_state.get('settings'):
+        return False, 'настройки живой базы пусты'
+    if not bc.working_days(real_state.get('settings') or {}, 14):
+        return False, 'рабочие дни не вычисляются из настроек'
+    return True, 'услуг: %d, настройки на месте, дни вычисляются' % len(real_state['services'])
+
+
+SELFTEST_CHAINS = [
+    ('Реестр кнопок и состояний', _chain_registry),
+    ('Запись от начала до конца', _chain_booking),
+    ('Повторный клиент', _chain_repeat_client),
+    ('Подтверждение записи', _chain_confirm),
+    ('Отмена записи', _chain_cancel),
+    ('Отмена из «Моих записей»', _chain_cancel_via_mine),
+    ('Бонусы и лимит 15%', _chain_bonus_spend),
+    ('Напоминание-сутки', _chain_reminders),
+    ('Возвращение клиентов', _chain_invite),
+    ('Техподдержка', _chain_support),
+    ('Защита от поломок', _chain_bad_input),
+    ('Живая база', _chain_live_data),
+]
+
+
+async def run_selftest():
+    """Сухой прогон всех цепочек: изолированная копия данных, все отправки и записи
+    в базу перехватываются — ничего не уходит наружу. Возвращает (ok, отчёт, сек)."""
+    t0 = time.time()
+    real_bot = bot
+    st_g = ('bot', 'STATE', 'sb_upsert_one', 'refresh', 'send_admin', 'send_support',
+            'notify_fail', 'open_ticket', 'PENDING', 'KNOWN_APPTS', 'KNOWN_STATUS',
+            'SUPPORT_CHAT_ID', 'SUPPORT_LAST')
+    saved = {k: globals()[k] for k in st_g}
+    st = {
+        'services': copy.deepcopy(saved['STATE'].get('services') or []),
+        'settings': copy.deepcopy(saved['STATE'].get('settings') or {}),
+        'appointments': [],
+        'clients': [],
+    }
+    st['settings'].update({'bonusOn': True, 'bonusRate': 10, 'bonusMaxPct': 15, 'bonusExpireDays': 365})
+    ups, admins, fails, inbox = [], [], [], []
+    fake_bot = _SelfTestBot(real_bot, inbox)
+
+    async def fake_upsert(table, row):
+        ups.append((table, row))
+
+    async def fake_admin(text):
+        admins.append(text)
+
+    async def fake_support(text):
+        admins.append('[поддержка] ' + text)
+
+    async def fake_fail(kind, e):
+        fails.append((kind, e))
+
+    async def fake_refresh():
+        pass
+
+    async def fake_ticket(chat_id):
+        return (None, True)
+
+    globals().update({
+        'bot': fake_bot, 'STATE': st, 'sb_upsert_one': fake_upsert, 'refresh': fake_refresh,
+        'send_admin': fake_admin, 'send_support': fake_support, 'notify_fail': fake_fail,
+        'open_ticket': fake_ticket, 'PENDING': {}, 'KNOWN_APPTS': set(), 'KNOWN_STATUS': {},
+        'SUPPORT_CHAT_ID': ST_CHAT_B,
+    })
+
+    rep = []
+    try:
+        for name, fn in SELFTEST_CHAINS:
+            try:
+                okc, detail = await fn(st, {'inbox': inbox, 'ups': ups, 'admins': admins, 'fails': fails,
+                                            'real_state': saved['STATE']})
+            except Exception as e:
+                okc, detail = False, 'упало: %s: %s' % (type(e).__name__, str(e)[:160])
+            rep.append((name, okc, detail))
+    finally:
+        globals().update(saved)
+    return all(okc for _, okc, _ in rep), rep, time.time() - t0
+
+
+async def selftest_loop(interval: float = SELFTEST_INTERVAL):
+    """Автопрогон цепочек раз в interval секунд. Всё тихо: только лог — в личку ничего."""
+    global SELFTEST_LAST_TS, SELFTEST_LAST_OK, SELFTEST_LAST_REPORT
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            ok_all, rep, secs = await run_selftest()
+            SELFTEST_LAST_TS = time.time()
+            SELFTEST_LAST_OK = ok_all
+            SELFTEST_LAST_REPORT = rep
+            bad = [n for n, okc, _ in rep if not okc]
+            if ok_all:
+                log.info('самопроверка: все цепочки ОК (%d, %.1f с)', len(rep), secs)
+            else:
+                log.warning('самопроверка: сбои в цепочках: %s', ', '.join(bad))
+        except Exception as e:
+            log.warning('самопроверка не прошла целиком: %r', e)
+            await notify_fail('selftest', e)
+
+
 @dp.message(Command('diag'))
 async def cmd_diag(m: Message):
     if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
@@ -1355,7 +1893,8 @@ async def cmd_diag(m: Message):
     lines.append('   ' + ' · '.join(alive))
     parts = []
     for key, name in (('reminders', 'напоминания'), ('invites', 'возвращение клиентов'),
-                      ('watch', 'дозор записей'), ('keepalive', 'самопинг'), ('pingwatch', 'сторож пингов')):
+                      ('watch', 'дозор записей'), ('keepalive', 'самопинг'), ('pingwatch', 'сторож пингов'),
+                      ('selftest', 'самопроверка')):
         t = TASKS.get(key)
         if t is None:
             parts.append('⚠️ %s: не запущена' % name)
@@ -1381,6 +1920,15 @@ async def cmd_diag(m: Message):
         except Exception as e:
             ok_all = False
             lines.append('5️⃣ Поддержка: ❌ доставка не удалась: %s: %s' % (type(e).__name__, str(e)[:120]))
+    if SELFTEST_LAST_TS:
+        st_ok = sum(1 for _, okc, _ in SELFTEST_LAST_REPORT if okc)
+        lines.append('7️⃣ Самопроверка: %s %d/%d цепочек — %s'
+                     % ('✅' if SELFTEST_LAST_OK else '❌', st_ok, len(SELFTEST_LAST_REPORT), _ago(SELFTEST_LAST_TS)))
+        if not SELFTEST_LAST_OK:
+            ok_all = False
+    else:
+        lines.append('7️⃣ Самопроверка: ❔ ещё не запускалась (автопрогон раз в %d мин; вручную — /selftest)'
+                     % (SELFTEST_INTERVAL // 60))
     lines.append('6️⃣ Админ: id %s (отчёт продублирован в поддержку)' % ADMIN_CHAT_ID)
     now_msk = datetime.now(timezone(timedelta(hours=3)))
     lines.append('🕐 Время бота: %s МСК' % now_msk.strftime('%H:%M:%S, %d.%m.%Y'))
@@ -1682,12 +2230,14 @@ async def cmd_helpsup(m: Message):
         return
     await m.answer('🛟 Команды поддержки:\n'
                    '/diag — самодиагностика бота и базы\n'
+                   '/selftest — самопроверка всех цепочек бота (на изолированной копии данных)\n'
                    '/tickets — открытые чаты с клиентами\n'
                    '/done [номер] — закрыть чат (без номера — последний активный); /close — синоним\n'
                    '/check — кандидаты на возвращение, с кнопками отправки\n'
                    '/id — узнать chat id\n'
                    '/helpsup — этот список\n\n'
-                   'Ответ клиенту: напиши обычным текстом в этом чате — уйдёт в его открытый чат поддержки.')
+                   'Ответ клиенту: напиши обычным текстом в этом чате — уйдёт в его открытый чат поддержки.\n\n'
+                   'Если бот сломается — здесь появится «🚨 Сбой бота» с деталями.')
 
 
 @dp.message(F.chat.id == SUPPORT_CHAT_ID)
@@ -1802,6 +2352,7 @@ async def main():
         'watch': asyncio.create_task(appts_watch_loop()),
         'keepalive': asyncio.create_task(keep_alive_loop()),
         'pingwatch': asyncio.create_task(ping_watch_loop()),
+        'selftest': asyncio.create_task(selftest_loop()),
     }
     try:
         uname = (await bot.get_me()).username
