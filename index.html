@@ -744,7 +744,7 @@ document.querySelectorAll('button.tab').forEach(function(btn){
   btn.addEventListener('click',function(){
     document.querySelectorAll('button.tab').forEach(function(b){b.classList.remove('active');});
     btn.classList.add('active');
-    ['calendar','clients','services','reports','settings'].forEach(function(t){
+    ['calendar','clients','services','records','reports','settings'].forEach(function(t){
       document.getElementById('tab-'+t).classList.toggle('hidden',t!==btn.dataset.tab);
     });
     selectedClientId=null;
