@@ -125,6 +125,17 @@ main{max-width:1080px;margin:0 auto;padding:28px 20px 80px}
   .stat{min-width:105px}
   .stat b{font-size:21px}
 }
+
+/* --- вкладка «Все записи» --- */
+#tab-records .rec-row{display:flex;gap:12px;align-items:flex-start;padding:10px 14px;border:1px solid rgba(0,0,0,.09);border-radius:12px;margin-bottom:8px;flex-wrap:wrap}
+#tab-records .rec-when{min-width:112px;font-weight:600;font-size:13px;line-height:1.45}
+#tab-records .rec-time{font-weight:400;color:var(--muted)}
+#tab-records .rec-what{flex:1;min-width:220px}
+#tab-records .rec-what .sub{font-size:12px;color:var(--muted);margin-top:3px}
+#tab-records .rec-right{text-align:right;min-width:110px}
+#tab-records .rec-status{display:inline-block;font-size:12px;padding:3px 10px;border-radius:20px;white-space:nowrap}
+#tab-records .rec-src{font-size:11px;color:var(--muted);margin-top:3px;white-space:nowrap}
+#tab-records .rec-info{font-size:12px;color:var(--muted);margin:10px 2px 0}
 </style>
 </head>
 <body>
@@ -136,6 +147,7 @@ main{max-width:1080px;margin:0 auto;padding:28px 20px 80px}
     <button class="tab active" data-tab="calendar">Запись</button>
     <button class="tab" data-tab="clients">Клиенты</button>
     <button class="tab" data-tab="services">Услуги</button>
+    <button class="tab" data-tab="records">Все записи</button>
     <button class="tab" data-tab="reports">Отчёты</button>
     <button class="tab" data-tab="settings">Настройки</button>
   </nav><span id="sync-badge" hidden style="margin-left:12px;font-size:12px;color:#8a6a4f;white-space:nowrap"></span>
@@ -190,6 +202,27 @@ main{max-width:1080px;margin:0 auto;padding:28px 20px 80px}
     </div>
     <div class="topbar"><input class="search" id="client-search" placeholder="Поиск по имени или телефону…"><select id="client-filter" class="search" style="width:auto;flex:0 0 auto"><option value="0">Все клиенты</option><option value="30">Не был 30+ дней</option><option value="60">Не был 60+ дней</option><option value="90">Не был 90+ дней</option></select></div>
     <div id="clients-body"></div>
+  </section>
+
+  <section id="tab-records" class="hidden">
+    <div class="topbar">
+      <h2>Все записи</h2>
+      <div style="flex:1"></div>
+      <button class="btn ghost small" id="rec-refresh">Обновить из базы</button>
+    </div>
+    <div class="topbar">
+      <input class="search" id="rec-search" placeholder="Поиск: имя, телефон, услуга, заметка…">
+    </div>
+    <div class="chips" id="rec-status-chips">
+      <button class="chip active" data-rf="all">Все</button>
+      <button class="chip" data-rf="new">Новые</button>
+      <button class="chip" data-rf="confirmed">Подтверждены</button>
+      <button class="chip" data-rf="done">Выполнены</button>
+      <button class="chip" data-rf="canceled">Отменены</button>
+      <button class="chip" data-rf="noshow">Не пришёл</button>
+    </div>
+    <div id="rec-info" class="rec-info"></div>
+    <div id="rec-body"></div>
   </section>
 
   <section id="tab-services" class="hidden">
@@ -1606,6 +1639,56 @@ document.getElementById('v-save').onclick=function(){
   save();hide('modal-visit');renderClientDetail();
 };
 document.getElementById('v-cancel').onclick=function(){hide('modal-visit');};
+
+
+// ---------- вкладка «Все записи» ----------
+var REC_STATUSES={new:'Новая',confirmed:'Подтверждена',done:'Выполнена',canceled:'Отменена',noshow:'Не пришёл'};
+var recStatusF='all';
+function recHHMM(mins){var h=Math.floor(mins/60),m=mins%60;return (h<10?'0':'')+h+':'+(m<10?'0':'')+m;}
+function recFmtDate(ds){ds=String(ds||'');if(ds.length!==10)return ds;return ds.slice(8,10)+'.'+ds.slice(5,7)+'.'+ds.slice(0,4);}
+function recFmtMoney(n){return String(Math.round(+n||0)).replace(/\B(?=(\d{3})+(?!\d))/g,' ')+' ₽';}
+function recRender(){
+  var bodyEl=document.getElementById('rec-body');if(!bodyEl)return;
+  var q=(document.getElementById('rec-search').value||'').toLowerCase();
+  var cl={};state.clients.forEach(function(c){if(c)cl[c.id]=c;});
+  var sv={};state.services.forEach(function(s){if(s)sv[s.id]=s;});
+  var list=state.appointments.slice().sort(function(a,b){return ((b.date||'')+' '+(b.start||'')).localeCompare((a.date||'')+' '+(a.start||''));});
+  var body='',n=0;
+  list.forEach(function(a){
+    if(!a)return;
+    var st=a.status||'new';
+    if(recStatusF!=='all'&&st!==recStatusF)return;
+    var c=cl[a.clientId]||{},s=sv[a.serviceId]||{};
+    var hay=((c.name||'')+' '+(c.phone||'')+' '+(s.name||'')+' '+(a.note||'')).toLowerCase();
+    if(q&&hay.indexOf(q)<0)return;
+    n++;
+    var col=STATUS_COLORS[st]||'#666',bg=STATUS_BG[st]||'transparent';
+    var label=REC_STATUSES[st]||st;
+    var end='',t0=String(a.start||'').split(':'),d0=parseInt(a.dur||0,10)||0;
+    if(t0.length===2&&d0>0)end=recHHMM(parseInt(t0[0],10)*60+parseInt(t0[1],10)+d0);
+    body+='<div class="rec-row">'
+      +'<div class="rec-when">'+recFmtDate(a.date)+'<br><span class="rec-time">'+esc(a.start||'')+(end?'–'+end:'')+'</span></div>'
+      +'<div class="rec-what"><b>'+esc((c.name||'клиент не найден')+' · '+(s.name||a.serviceId||'услуга не найдена'))+'</b>'+(a.price?' — '+recFmtMoney(a.price):'')
+      +'<div class="sub">'+(c.phone?esc(c.phone):'')+(a.note?' · '+esc(a.note):'')+'</div></div>'
+      +'<div class="rec-right"><span class="rec-status" style="color:'+col+';background:'+bg+'">'+esc(label)+'</span>'
+      +((+a.bonusEarned||0)?'<div class="rec-src">бонусы +'+a.bonusEarned+'</div>':'')
+      +((+a.bonusSpent||0)?'<div class="rec-src">бонусы −'+a.bonusSpent+'</div>':'')
+      +'</div></div>';
+  });
+  if(!n)body='<div class="empty"><span class="big">✦</span>Записей не нашлось — подправь фильтры или нажми «Обновить из базы»</div>';
+  bodyEl.innerHTML=body;
+}
+document.getElementById('rec-refresh').addEventListener('click',function(){
+  if(typeof syncRun==='function'){syncRun('records');setTimeout(recRender,2500);}
+  else recRender();
+});
+document.getElementById('rec-search').addEventListener('input',recRender);
+document.querySelectorAll('#rec-status-chips .chip').forEach(function(b){b.addEventListener('click',function(){
+  document.querySelectorAll('#rec-status-chips .chip').forEach(function(x){x.classList.remove('active');});
+  b.classList.add('active');recStatusF=b.getAttribute('data-rf')||'all';recRender();
+});});
+var recTabBtn=document.querySelector('button.tab[data-tab="records"]');
+if(recTabBtn)recTabBtn.addEventListener('click',function(){recRender();});
 
 // ---------- modal helpers ----------
 function show(id){document.getElementById(id).classList.remove('hidden');}
