@@ -136,6 +136,9 @@ main{max-width:1080px;margin:0 auto;padding:28px 20px 80px}
 #tab-records .rec-status{display:inline-block;font-size:12px;padding:3px 10px;border-radius:20px;white-space:nowrap}
 #tab-records .rec-src{font-size:11px;color:var(--muted);margin-top:3px;white-space:nowrap}
 #tab-records .rec-info{font-size:12px;color:var(--muted);margin:10px 2px 0}
+#tab-records .rec-row{cursor:pointer}
+#tab-records .rec-row:hover{background:rgba(138,106,79,.06)}
+#tab-records .rec-day-head{font-weight:700;font-size:13px;color:var(--muted);margin:14px 2px 6px;border-bottom:1px solid var(--border);padding-bottom:4px}
 
 /* --- Support: логи --- */
 #modal-support .modal{max-width:560px}
@@ -218,6 +221,8 @@ main{max-width:1080px;margin:0 auto;padding:28px 20px 80px}
     <div class="topbar">
       <h2>Все записи</h2>
       <div style="flex:1"></div>
+      <select id="rec-period" style="padding:8px 12px;border:1px solid var(--border);border-radius:10px;background:#fff;font:inherit"><option value="all">Всё время</option><option value="today">Сегодня</option><option value="week">Эта неделя</option><option value="month">Этот месяц</option></select>
+      <select id="rec-sort" style="padding:8px 12px;border:1px solid var(--border);border-radius:10px;background:#fff;font:inherit"><option value="new">Сначала новые</option><option value="old">Сначала старые</option></select>
       <button class="btn ghost small" id="rec-refresh">Обновить из базы</button>
     </div>
     <div class="topbar">
@@ -291,6 +296,10 @@ main{max-width:1080px;margin:0 auto;padding:28px 20px 80px}
     <p class="hint" style="margin-top:0">Обеды, отпуска и отдельные нерабочие дни: на это время записи не попадут.</p>
     <div id="breaks-body"></div>
     <div style="margin-top:10px"><button class="btn" id="add-break">+ Закрыть окно</button></div>
+    <div class="sec-h">Расписание по неделям</div>
+        <p class="hint">Задайте рабочие дни для конкретной недели — например, 14–20.12 одни дни, 21–27.12 другие. Неделя перекрывает обычное расписание.</p>
+        <div id="weeks-body"></div>
+        <div style="margin-top:10px"><button class="btn" id="add-week">+ Задать неделю</button></div>
   </section>
 </main>
 
@@ -433,6 +442,19 @@ main{max-width:1080px;margin:0 auto;padding:28px 20px 80px}
     <div class="actions">
       <button class="btn" id="b-save">Закрыть</button>
       <button class="btn ghost" id="b-cancel">Отмена</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay hidden" id="modal-week">
+  <div class="modal" style="max-width:480px">
+    <h2>Расписание недели</h2>
+    <div class="fld"><label>Неделя (дата внутри неё — возьмём с понедельника)</label><input type="date" id="w-date"></div>
+    <div id="w-days"></div>
+    <div class="actions">
+      <button class="btn" id="w-save">Сохранить</button>
+      <button class="btn ghost" id="w-cancel">Отмена</button>
+      <button class="btn danger hidden" id="w-del">Удалить неделю</button>
     </div>
   </div>
 </div>
@@ -585,6 +607,7 @@ function load(){
   if(!state.settings.days){state.settings.days=[];for(var i=0;i<7;i++)state.settings.days.push({dow:i,on:true,start:'12:00',end:'22:00'});}
   if(!state.settings.overrides)state.settings.overrides={};
   if(!state.settings.breaks)state.settings.breaks=[];
+  if(!state.settings.weekSchedules)state.settings.weekSchedules=[];
 if(state.settings.pause==null)state.settings.pause=15;
 if(state.settings.bonusOn==null)state.settings.bonusOn=true;
 if(state.settings.bonusRate==null)state.settings.bonusRate=5;
@@ -1453,6 +1476,7 @@ function renderSettings(){
     bh+='<div class="svc-row"><b>'+esc(b.label||'Закрыто')+'</b><span class="meta">'+when+(b.allDay?' · весь день':' · '+b.start+'–'+b.end)+'</span><button class="btn danger small" data-delb="'+b.id+'">Удалить</button></div>';
   });
   document.getElementById('breaks-body').innerHTML=bh;
+  renderWeekSchedules();
 }
 document.getElementById('hours-body').addEventListener('change',function(e){
   var t=e.target;
@@ -1473,6 +1497,96 @@ document.getElementById('breaks-body').addEventListener('click',function(e){
   var del=e.target.closest('[data-delb]');
   if(del){state.settings.breaks=state.settings.breaks.filter(function(b){return b.id!==del.dataset.delb;});save();renderSettings();renderCalendar();}
 });
+// ---------- расписание по неделям ----------
+var weekEditStart=null;
+function weekStartOf(ds){var d=parseDS(ds);return dstr(addDays(d,-((d.getDay()+6)%7)));}
+function renderWeekEditor(startDs){
+  weekEditStart=startDs;
+  var s=parseDS(startDs);
+  var existing=(state.settings.weekSchedules||[]).filter(function(w){return w.start===startDs;})[0];
+  var html='';
+  for(var i=0;i<7;i++){
+    var dd=addDays(s,i),ds=dstr(dd);
+    var src=existing?existing.days[i]:null;
+    var base=state.settings.days[i];
+    var on,st,en;
+    if(src){on=src.on;st=src.start;en=src.end;}
+    else{
+      var ov=state.settings.overrides[ds];
+      if(ov&&ov.on){on=true;st=ov.start||base.start;en=ov.end||base.end;}
+      else if(ov){on=false;st=base.start;en=base.end;}
+      else{on=base.on;st=base.start;en=base.end;}
+    }
+    html+='<div class="svc-row"><b style="flex:0 0 120px">'+DAY_NAMES[i]+' '+('0'+dd.getDate()).slice(-2)+'.'+('0'+(dd.getMonth()+1)).slice(-2)+'</b>'+
+      '<label style="display:flex;gap:6px;align-items:center;font-size:13px;cursor:pointer"><input type="checkbox" data-wi="'+i+'" '+(on?'checked':'')+' style="width:auto">Работаю</label>'+
+      '<input type="time" class="mini-inp" data-wst="'+i+'" value="'+(st||'12:00')+'">'+
+      '<span class="meta">—</span>'+
+      '<input type="time" class="mini-inp" data-wen="'+i+'" value="'+(en||'22:00')+'"></div>';
+  }
+  document.getElementById('w-days').innerHTML=html;
+  document.getElementById('w-del').classList.toggle('hidden',!existing);
+}
+function openWeekModal(startDs){
+  document.getElementById('w-date').value=startDs;
+  renderWeekEditor(startDs);
+  show('modal-week');
+}
+document.getElementById('w-date').addEventListener('change',function(){
+  var st=weekStartOf(this.value);
+  this.value=st;
+  renderWeekEditor(st);
+});
+document.getElementById('w-save').onclick=function(){
+  if(!weekEditStart)return;
+  var ov=state.settings.overrides,days=[];
+  for(var i=0;i<7;i++){
+    var ds=dstr(addDays(parseDS(weekEditStart),i));
+    var cb=document.querySelector('[data-wi="'+i+'"]');
+    var on=cb?cb.checked:false;
+    var st=document.querySelector('[data-wst="'+i+'"]').value||'12:00';
+    var en=document.querySelector('[data-wen="'+i+'"]').value||'22:00';
+    ov[ds]=on?{on:true,start:st,end:en}:{on:false};
+    days.push({on:on,start:st,end:en});
+  }
+  state.settings.weekSchedules=(state.settings.weekSchedules||[]).filter(function(w){return w.start!==weekEditStart;});
+  state.settings.weekSchedules.push({start:weekEditStart,days:days});
+  save();hide('modal-week');renderSettings();renderCalendar();
+};
+document.getElementById('w-del').onclick=function(){
+  if(!weekEditStart)return;
+  state.settings.weekSchedules=(state.settings.weekSchedules||[]).filter(function(w){return w.start!==weekEditStart;});
+  for(var i=0;i<7;i++){delete state.settings.overrides[dstr(addDays(parseDS(weekEditStart),i))];}
+  save();hide('modal-week');renderSettings();renderCalendar();
+};
+document.getElementById('w-cancel').onclick=function(){hide('modal-week');};
+document.getElementById('add-week').onclick=function(){openWeekModal(weekStartOf(dstr(new Date())));};
+function renderWeekSchedules(){
+  var list=(state.settings.weekSchedules||[]).slice().sort(function(a,b){return a.start<b.start?-1:1;});
+  var html='';
+  if(!list.length)html='<p class="hint">Недельных расписаний нет — работают обычные дни недели.</p>';
+  list.forEach(function(w){
+    var s=parseDS(w.start),e=addDays(s,6);
+    var work=w.days.map(function(d,i){return d.on?DAY_NAMES[i]:null;}).filter(Boolean).join(' ');
+    var past=dstr(e)<dstr(new Date())?' <span class="meta">(прошедшая)</span>':'';
+    html+='<div class="svc-row"><b style="flex:0 0 auto">'+('0'+s.getDate()).slice(-2)+'.'+('0'+(s.getMonth()+1)).slice(-2)+' – '+('0'+e.getDate()).slice(-2)+'.'+('0'+(e.getMonth()+1)).slice(-2)+past+'</b>'+
+      '<span class="meta">'+(work||'все дни закрыты')+'</span>'+
+      '<button class="btn ghost small" data-wedit="'+w.start+'">Изменить</button>'+
+      '<button class="btn danger small" data-wdel="'+w.start+'">Удалить</button></div>';
+  });
+  document.getElementById('weeks-body').innerHTML=html;
+}
+document.getElementById('weeks-body').addEventListener('click',function(e){
+  var ed=e.target.closest('[data-wedit]');
+  if(ed){openWeekModal(ed.dataset.wedit);return;}
+  var dl=e.target.closest('[data-wdel]');
+  if(dl){
+    var start=dl.dataset.wdel;
+    state.settings.weekSchedules=(state.settings.weekSchedules||[]).filter(function(w){return w.start!==start;});
+    for(var i=0;i<7;i++){delete state.settings.overrides[dstr(addDays(parseDS(start),i))];}
+    save();renderSettings();renderCalendar();
+  }
+});
+
 function updateBreakFields(){
   var w=document.getElementById('b-type').value==='weekly';
   document.getElementById('b-date-wrap').classList.toggle('hidden',w);
@@ -1675,14 +1789,21 @@ var REC_STATUSES={new:'Новая',confirmed:'Подтверждена',done:'В
 var recStatusF='all';
 function recHHMM(mins){var h=Math.floor(mins/60),m=mins%60;return (h<10?'0':'')+h+':'+(m<10?'0':'')+m;}
 function recFmtDate(ds){ds=String(ds||'');if(ds.length!==10)return ds;return ds.slice(8,10)+'.'+ds.slice(5,7)+'.'+ds.slice(0,4);}
+function recPlural(n){var m=n%100,h=n%10;if(m>=11&&m<=14)return 'записей';if(h===1)return 'запись';if(h>=2&&h<=4)return 'записи';return 'записей';}
 function recFmtMoney(n){return String(Math.round(+n||0)).replace(/\B(?=(\d{3})+(?!\d))/g,' ')+' ₽';}
 function recRender(){
   var bodyEl=document.getElementById('rec-body');if(!bodyEl)return;
   var q=(document.getElementById('rec-search').value||'').toLowerCase();
   var cl={};state.clients.forEach(function(c){if(c)cl[c.id]=c;});
   var sv={};state.services.forEach(function(s){if(s)sv[s.id]=s;});
-  var list=state.appointments.slice().sort(function(a,b){return ((b.date||'')+' '+(b.start||'')).localeCompare((a.date||'')+' '+(a.start||''));});
-  var body='',n=0;
+  var per=document.getElementById('rec-period').value||'all';
+  var now=new Date(),pFrom=null,pTo=null;
+  if(per==='today'){pFrom=dstr(now);pTo=dstr(now);}
+  else if(per==='week'){var mon=addDays(now,-((now.getDay()+6)%7));pFrom=dstr(mon);pTo=dstr(addDays(mon,6));}
+  else if(per==='month'){pFrom=dstr(new Date(now.getFullYear(),now.getMonth(),1));pTo=dstr(new Date(now.getFullYear(),now.getMonth()+1,0));}
+  var dir=(document.getElementById('rec-sort').value||'new')==='old'?1:-1;
+  var list=state.appointments.slice().sort(function(a,b){return dir*(((a.date||'')+' '+(a.start||'')).localeCompare((b.date||'')+' '+(b.start||'')));});
+  var body='',n=0,sum=0,prevDate=null;
   list.forEach(function(a){
     if(!a)return;
     var st=a.status||'new';
@@ -1690,12 +1811,20 @@ function recRender(){
     var c=cl[a.clientId]||{},s=sv[a.serviceId]||{};
     var hay=((c.name||'')+' '+(c.phone||'')+' '+(s.name||'')+' '+(a.note||'')).toLowerCase();
     if(q&&hay.indexOf(q)<0)return;
+    if(pFrom&&(a.date||'')<pFrom)return;
+    if(pTo&&(a.date||'')>pTo)return;
+    if(st!=='canceled'&&st!=='noshow')sum+=(+a.price||0);
     n++;
     var col=STATUS_COLORS[st]||'#666',bg=STATUS_BG[st]||'transparent';
     var label=REC_STATUSES[st]||st;
     var end='',t0=String(a.start||'').split(':'),d0=parseInt(a.dur||0,10)||0;
     if(t0.length===2&&d0>0)end=recHHMM(parseInt(t0[0],10)*60+parseInt(t0[1],10)+d0);
-    body+='<div class="rec-row">'
+    if(a.date&&a.date.length===10&&a.date!==prevDate){
+      var pd=parseDS(a.date);
+      body+='<div class="rec-day-head">'+DAY_NAMES[(pd.getDay()+6)%7]+' '+a.date.slice(8,10)+'.'+a.date.slice(5,7)+'</div>';
+      prevDate=a.date;
+    }
+    body+='<div class="rec-row" data-id="'+esc(a.id||'')+'">'
       +'<div class="rec-when">'+recFmtDate(a.date)+'<br><span class="rec-time">'+esc(a.start||'')+(end?'–'+end:'')+'</span></div>'
       +'<div class="rec-what"><b>'+esc((c.name||'клиент не найден')+' · '+(s.name||a.serviceId||'услуга не найдена'))+'</b>'+(a.price?' — '+recFmtMoney(a.price):'')
       +'<div class="sub">'+(c.phone?esc(c.phone):'')+(a.note?' · '+esc(a.note):'')+'</div></div>'
@@ -1705,6 +1834,7 @@ function recRender(){
       +'</div></div>';
   });
   if(!n)body='<div class="empty"><span class="big">✦</span>Записей не нашлось — подправь фильтры или нажми «Обновить из базы»</div>';
+  document.getElementById('rec-info').innerHTML=n?(n+' '+recPlural(n)+(sum>0?' · на '+recFmtMoney(sum):'')):'';
   bodyEl.innerHTML=body;
 }
 document.getElementById('rec-refresh').addEventListener('click',function(){
@@ -1718,6 +1848,19 @@ document.querySelectorAll('#rec-status-chips .chip').forEach(function(b){b.addEv
 });});
 var recTabBtn=document.querySelector('button.tab[data-tab="records"]');
 if(recTabBtn)recTabBtn.addEventListener('click',function(){recRender();});
+document.getElementById('rec-period').addEventListener('change',recRender);
+document.getElementById('rec-sort').addEventListener('change',recRender);
+document.getElementById('rec-body').addEventListener('click',function(e){
+  var r=e.target.closest('.rec-row');
+  if(!r||!r.dataset.id)return;
+  var a=state.appointments.filter(function(x){return x&&x.id===r.dataset.id;})[0];
+  if(!a||!a.clientId)return;
+  var c=byId(a.clientId,state.clients);
+  if(!c)return;
+  selectedClientId=c.id;
+  var tb=document.querySelector('button.tab[data-tab="clients"]');
+  if(tb)tb.click();else renderClients();
+});
 
 
 // ---------- Support: логи ----------
