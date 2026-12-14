@@ -1389,28 +1389,32 @@ async def _disk_req(method, verb='GET', params=None, data=None):
                 body = None
             if r.status < 400:
                 return True, body, None
-            msg = ((body or {}).get('message') or (body or {}).get('description') or ('HTTP %s' % r.status))
-            return False, body, msg
+            msg = ((body or {}).get('message') or (body or {}).get('description') or '')
+            return False, body, ('HTTP %s: %s' % (r.status, msg)).rstrip(': ')
     except Exception as e:
         return False, None, repr(e)
 
 
 async def _disk_ensure_folder(path):
-    st, body, err = await _disk_req('/v1/disk/resources', params={'path': path})
-    if st:
-        return True, None
-    low = str(err or '').lower()
-    if '404' in str(err) or 'not found' in low:  # папки нет — создаём
-        st2, body2, err2 = await _disk_req('/v1/disk/resources', verb='PUT', params={'path': path})
-        if st2:
-            return True, None
-        if '409' in str(err2 or '') or 'already exists' in str(err2 or '').lower():
-            return True, None
-        return False, err2
-    if '409' in str(err) or 'already exists' in low:
-        return True, None
-    return False, err
-
+    # Проверяет, что папка есть; нет — создаёт по уровням (родитель тоже может отсутствовать)
+    parts = [p for p in path.split('/') if p]
+    cur = 'disk:/'
+    for comp in parts:
+        cur = cur.rstrip('/') + '/' + comp
+        st, body, err = await _disk_req('/v1/disk/resources', params={'path': cur})
+        if st:
+            continue
+        if '404' in str(err) or 'not found' in str(err).lower():  # папки нет — создаём
+            st2, body2, err2 = await _disk_req('/v1/disk/resources', verb='PUT', params={'path': cur})
+            if st2:
+                continue
+            if '409' in str(err2 or '') or 'already exists' in str(err2 or '').lower():
+                continue
+            return False, err2
+        if '409' in str(err) or 'already exists' in str(err).lower():
+            continue
+        return False, err
+    return True, None
 
 async def disk_upload(name, data):
     # Загружает файл в папку бэкапов Диска -> (ok, err)
