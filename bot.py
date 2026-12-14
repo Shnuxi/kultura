@@ -12,6 +12,8 @@
 import asyncio
 import base64
 import copy
+import hashlib
+import json
 import logging
 import os
 import random
@@ -560,6 +562,13 @@ async def do_create(chat):
     }
     await sb_upsert_one('appointments', appt)
     await log_event('bot', 'appt_create', 'новая запись: %s — %s %s %s' % ((cl or {}).get('name') or '?', (svc or {}).get('name') or '?', appt.get('date'), appt.get('start')))
+    BK['since'] += 1
+    if YADISK_TOKEN and BK['since'] >= BACKUP_EVERY_N and time.time() - BK['last'] > BACKUP_GAP:
+        BK['since'] = 0
+        try:
+            asyncio.create_task(do_backup(manual=False, trigger='records'))
+        except Exception:
+            pass
     STATE['appointments'].append(appt)
     KNOWN_APPTS.add(appt['id'])
     KNOWN_STATUS[appt['id']] = 'new'
@@ -1323,6 +1332,234 @@ async def invites_loop():
         await asyncio.sleep(1800)
 
 
+# ---------------- бэкапы: /backup + автобэкап на Яндекс Диск (Patch v1.1.8) ----------------
+
+YADISK_TOKEN = (os.environ.get('YADISK_TOKEN') or '').strip()  # OAuth-токен Диска, задаётся в Render
+BACKUP_DIR = 'disk:/Культура/бэкапы'  # куда складываем бэкапы на Диске
+BACKUP_KEEP = 300       # сколько авто-бэкапов хранить на Диске (старые удаляются; ручные с '-manual' не трогаем)
+BACKUP_INTERVAL = 600   # сек: проверка изменений и автобэкап каждые 10 минут
+BACKUP_GAP = 600        # сек: автобэкап не чаще раза в 10 минут
+BACKUP_EVERY_N = 20     # плюс немедленный автобэкап после каждых N новых записей
+BK = {'last': 0.0, 'since': 0, 'hash': None, 'ok': None, 'info': 'бэкапов ещё не было', 'count': 0}
+YADISK_API = 'https://cloud-api.yandex.net'
+
+
+# --- сборка дампа ---
+def _tables_snapshot():
+    # Данные всех таблиц в устойчивом порядке (для сравнения хэша между проверками)
+    return {
+        'clients': sorted(STATE.get('clients', []), key=lambda r: str(r.get('id'))),
+        'services': sorted(STATE.get('services', []), key=lambda r: str(r.get('id'))),
+        'appointments': sorted(STATE.get('appointments', []), key=lambda r: str(r.get('id'))),
+        'settings': STATE.get('settings', {}),
+    }
+
+
+def _data_hash():
+    return hashlib.sha256(json.dumps(_tables_snapshot(), ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
+
+
+async def collect_backup():
+    # свежие данные всех таблиц одним JSON. Если сеть дрогнула — бэкапим из памяти, не падаем.
+    try:
+        await refresh()
+    except Exception as e:
+        log.warning('бэкап: refresh не удался (%r), сохраняю данные из памяти', e)
+    payload = {
+        'generated_at': datetime.now(bc.MOSCOW).isoformat(timespec='seconds'),
+        'version': 'Patch v1.1.8',
+        'tables': _tables_snapshot(),
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=1).encode('utf-8')
+
+
+# --- Яндекс Диск: чистый HTTP, без внешних библиотек ---
+async def _disk_req(method, verb='GET', params=None, data=None):
+    # Запрос к API Диска -> (ok, json, err). 'no_token' — токен не настроен.
+    if not YADISK_TOKEN:
+        return False, None, 'no_token'
+    if HTTP is None:
+        return False, None, 'http_not_ready'
+    try:
+        async with HTTP.request(verb, YADISK_API + method, params=(params or {}),
+                                data=data, headers={'Authorization': 'OAuth ' + YADISK_TOKEN}) as r:
+            try:
+                body = await r.json(content_type=None)
+            except Exception:
+                body = None
+            if r.status < 400:
+                return True, body, None
+            msg = ((body or {}).get('message') or (body or {}).get('description') or ('HTTP %s' % r.status))
+            return False, body, msg
+    except Exception as e:
+        return False, None, repr(e)
+
+
+async def _disk_ensure_folder(path):
+    st, body, err = await _disk_req('/v1/disk/resources', params={'path': path})
+    if st:
+        return True, None
+    low = str(err or '').lower()
+    if '404' in str(err) or 'not found' in low:  # папки нет — создаём
+        st2, body2, err2 = await _disk_req('/v1/disk/resources', verb='PUT', params={'path': path})
+        if st2:
+            return True, None
+        if '409' in str(err2 or '') or 'already exists' in str(err2 or '').lower():
+            return True, None
+        return False, err2
+    if '409' in str(err) or 'already exists' in low:
+        return True, None
+    return False, err
+
+
+async def disk_upload(name, data):
+    # Загружает файл в папку бэкапов Диска -> (ok, err)
+    ok, err = await _disk_ensure_folder(BACKUP_DIR)
+    if not ok:
+        return False, err
+    st, body, err = await _disk_req('/v1/disk/resources/upload',
+                                    params={'path': BACKUP_DIR + '/' + name, 'overwrite': 'false'})
+    if not st:
+        return False, err
+    href = (body or {}).get('href')
+    if not href:
+        return False, 'нет ссылки загрузки'
+    try:
+        async with HTTP.request('PUT', href, data=data) as r:
+            if r.status < 400:
+                return True, None
+            return False, 'HTTP %s' % r.status
+    except Exception as e:
+        return False, repr(e)
+
+
+async def disk_cleanup(keep=BACKUP_KEEP):
+    # Удаляет старые авто-бэкапы, оставляя keep последних; ручные ('-manual') не трогаем.
+    st, body, err = await _disk_req('/v1/disk/resources', params={'path': BACKUP_DIR, 'limit': '1000'})
+    if not st:
+        return
+    items = (((body or {}).get('_embedded') or {}).get('items') or [])
+    autos = sorted([i for i in items
+                    if str(i.get('name', '')).startswith('kultura-backup-')
+                    and str(i.get('name', '')).endswith('.json')
+                    and 'manual' not in str(i.get('name', ''))],
+                   key=lambda i: str(i.get('name', '')))
+    for it in (autos[:-keep] if len(autos) > keep else []):
+        await _disk_req('/v1/disk/resources', verb='DELETE',
+                        params={'path': it.get('path'), 'permanently': 'true'})
+
+
+# --- сам бэкап: собрать -> загрузить -> почистить старое ---
+async def do_backup(manual=False, trigger='manual'):
+    # Возвращает (ok, info, size). При отсутствии токена — тихо: 'токен не настроен'.
+    ts = time.time()
+    if not manual and ts - BK['last'] < BACKUP_GAP:
+        return False, 'skip: недавно был бэкап', 0
+    try:
+        data = await collect_backup()
+        stamp = datetime.now(bc.MOSCOW).strftime('%Y-%m-%d-%H%M%S')
+        name = 'kultura-backup-%s%s.json' % (stamp, '-manual' if manual else '')
+        ok, err = await disk_upload(name, data)
+        if ok:
+            BK['last'] = ts
+            BK['since'] = 0
+            BK['ok'] = True
+            BK['info'] = '%d байт (%s)' % (len(data), trigger)
+            BK['count'] = BK.get('count', 0) + 1
+            await disk_cleanup()
+            await log_event('bot', 'backup_ok', '%s — %d байт (%s)' % (name, len(data), trigger))
+            return True, name, len(data)
+        if err == 'no_token':
+            BK['ok'] = None
+            BK['info'] = 'токен не настроен'
+            return False, 'токен не настроен', 0
+        BK['ok'] = False
+        BK['info'] = 'сбой: %s' % err
+        await log_event('bot', 'backup_fail', '%s: %s' % (trigger, err))
+        return False, err, 0
+    except Exception as e:
+        BK['ok'] = False
+        BK['info'] = 'сбой: %r' % e
+        await log_event('bot', 'backup_fail', '%s: %r' % (trigger, e))
+        return False, repr(e), 0
+
+
+async def backup_loop():
+    # Каждые BACKUP_INTERVAL секунд: если база изменилась с последнего бэкапа — новая копия на Диск.
+    # Первая проверка после старта делает копию всегда — страховка от «упал до первого бэкапа».
+    while True:
+        try:
+            if YADISK_TOKEN:
+                if _data_hash() != BK.get('hash'):
+                    BK['hash'] = _data_hash()
+                    ok, info, size = await do_backup(manual=False, trigger='auto')
+                    if ok:
+                        log.info('автобэкап: %s (%s байт)', info, size)
+                    else:
+                        log.warning('автобэкап: %s', info)
+        except Exception as e:
+            log.warning('backup_loop: %r', e)
+            await notify_fail('backup', e)
+        await asyncio.sleep(BACKUP_INTERVAL)
+
+
+# --- секция бэкапов для /diag ---
+async def backup_diag():
+    # Возвращает список строк для секции 8️⃣ диагностики.
+    if not YADISK_TOKEN:
+        return ['Бэкапы: /backup работает (дамп файлом в чат), автобэкап выключен — не задан YADISK_TOKEN в Render']
+    lines = ['Бэкапы на Диск: ✅ включён — проверка каждые %d мин (копия создаётся, только если база менялась),'
+             ' плюс после каждых %d новых записей; храним %d авто-копий'
+             % (BACKUP_INTERVAL // 60, BACKUP_EVERY_N, BACKUP_KEEP)]
+    if BK.get('ok') is True:
+        ts = datetime.fromtimestamp(BK['last'], bc.MOSCOW).strftime('%d.%m %H:%M')
+        lines.append('последний бэкап: %s МСК, %s; всего загружено файлов: %d' % (ts, BK.get('info') or '', BK.get('count', 0)))
+    elif BK.get('ok') is False:
+        lines.append('последний бэкап: ❌ %s' % (BK.get('info') or 'сбой'))
+    else:
+        lines.append('последний бэкап: ❔ ещё не было (первый пройдёт в течение %d мин после запуска бота)' % (BACKUP_INTERVAL // 60))
+    st, body, err = await _disk_req('/v1/disk/resources', params={'path': BACKUP_DIR, 'limit': '1000'})
+    if st:
+        items = (((body or {}).get('_embedded') or {}).get('items') or [])
+        names = sorted([str(i.get('name', '')) for i in items if str(i.get('name', '')).startswith('kultura-backup-')])
+        lines.append('файлов на Диске: %d в папке «Культура/бэкапы»' % len(names))
+        if names:
+            lines.append('самый свежий: %s' % names[-1])
+    else:
+        lines.append('папку на Диске проверить не удалось: %s' % err)
+    return lines
+
+
+# --- команда /backup: дамп файлом в чат + копия на Диск ---
+@dp.message(Command('backup'))
+async def cmd_backup(m: Message):
+    if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
+        return
+    await m.answer('💾 Собираю бэкап базы...')
+    data = await collect_backup()
+    stamp = datetime.now(bc.MOSCOW).strftime('%Y-%m-%d-%H%M%S')
+    name = 'kultura-backup-%s-manual.json' % stamp
+    n_cl = len(STATE.get('clients', []))
+    n_sv = len(STATE.get('services', []))
+    n_ap = len(STATE.get('appointments', []))
+    try:
+        await m.answer_document(
+            BufferedInputFile(data, name),
+            caption=r'💾 Бэкап базы «Культура»' + '\n%d клиентов, %d услуг, %d записей.\nВнутри телефоны клиентов — не публикуй и не пересылай.' % (n_cl, n_sv, n_ap))
+    except Exception as e:
+        log.warning('файл бэкапа не отправлен в чат: %s', e)
+    ok, err = await disk_upload(name, data)
+    if not YADISK_TOKEN:
+        await m.answer('На Диск не грузил: переменная YADISK_TOKEN не задана в Render — файл остался только здесь.\n'
+                       'Добавишь токен — автобэкапы начнут уходить на Диск сами: проверка каждые %d минут (копия — только если база менялась) и после каждых %d новых записей.' % (BACKUP_INTERVAL // 60, BACKUP_EVERY_N))
+    elif ok:
+        await m.answer('На Диск загружен: %s ✅' % name)
+    else:
+        await m.answer('На Диск не загрузился: %s' % err)
+    await log_event('bot', 'backup_manual', 'ручной бэкап; диск: %s' % ('ok' if ok else str(err)))
+
+
+
 # ---------------- самопроверка цепочек (Patch v1.1.8) ----------------
 
 SELFTEST_INTERVAL = 600  # автопрогон каждые 10 минут (просили 5–15, взял середину)
@@ -1911,7 +2148,7 @@ async def cmd_diag(m: Message):
     parts = []
     for key, name in (('reminders', 'напоминания'), ('invites', 'возвращение клиентов'),
                       ('watch', 'дозор записей'), ('keepalive', 'самопинг'), ('pingwatch', 'сторож пингов'),
-                      ('selftest', 'самопроверка')):
+                      ('selftest', 'самопроверка'), ('backup', 'автобэкап')):
         t = TASKS.get(key)
         if t is None:
             parts.append('⚠️ %s: не запущена' % name)
@@ -1946,6 +2183,13 @@ async def cmd_diag(m: Message):
     else:
         lines.append('7️⃣ Самопроверка: ❔ ещё не запускалась (автопрогон раз в %d мин; вручную — /selftest)'
                      % (SELFTEST_INTERVAL // 60))
+    try:
+        blines = await backup_diag()
+        lines.append('8️⃣ ' + blines[0])
+        lines.extend(blines[1:])
+    except Exception as e:
+        ok_all = False
+        lines.append('8️⃣ Бэкапы: ❌ проверка не удалась: %s: %s' % (type(e).__name__, str(e)[:120]))
     lines.append('6️⃣ Админ: id %s (отчёт продублирован в поддержку)' % ADMIN_CHAT_ID)
     now_msk = datetime.now(timezone(timedelta(hours=3)))
     lines.append('🕐 Время бота: %s МСК' % now_msk.strftime('%H:%M:%S, %d.%m.%Y'))
@@ -2366,6 +2610,7 @@ async def main():
         await notify_fail('startup', e)
     await start_http()
     TASKS = {
+        'backup': asyncio.create_task(backup_loop()),
         'reminders': asyncio.create_task(reminders_loop()),
         'invites': asyncio.create_task(invites_loop()),
         'watch': asyncio.create_task(appts_watch_loop()),
