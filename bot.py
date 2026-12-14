@@ -1142,6 +1142,26 @@ async def cb_no(c: CallbackQuery):
     await set_status(c, c.data.split(':', 1)[1], 'canceled', 'отменена')
 
 
+@dp.callback_query(F.data.startswith('fb:'))
+async def cb_feedback(c: CallbackQuery):
+    """Ответ клиента на опрос после визита."""
+    await c.answer()
+    _, val, aid = c.data.split(':', 2)
+    if val not in ('good', 'bad'):
+        return
+    a = next((x for x in STATE['appointments'] if x.get('id') == aid), None)
+    if not a or a.get('feedback') in ('good', 'bad'):
+        return
+    try:
+        await c.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await fb_apply(a, val)
+    await bot.send_message(c.from_user.id,
+                           'Рады слышать! Спасибо, что были 🤍' if val == 'good'
+                           else 'Спасибо за честность — учтём и всё поправим.')
+
+
 async def do_spend(chat, appt_id, spend):
     """Списать бонусы с записи: уменьшает цену записи и пишет appt.bonusSpent."""
     appt = next((a for a in STATE['appointments'] if a.get('id') == appt_id), None)
@@ -1308,15 +1328,19 @@ async def cb_rc2(c: CallbackQuery):
 
 
 # ---------------- напоминания ----------------
-def remind1d_list(tomorrow):
-    """Записи на завтра, которым нужно повторное подтверждение."""
+def remind24_list(now):
+    """Записи, у которых наступило время напоминания РОВНО за 24 часа:
+    now >= визит - 24ч, визит ещё не прошёл, напоминание не отправлено."""
     out = []
     for a in STATE['appointments']:
-        if a.get('date') != tomorrow or a.get('remind1d'):
+        if a.get('remind1d') or a.get('status') not in ('new', 'confirmed') or not a.get('tg'):
             continue
-        if a.get('status') not in ('new', 'confirmed') or not a.get('tg'):
+        try:
+            dt = datetime.strptime('%s %s' % (a['date'], a['start']), '%Y-%m-%d %H:%M').replace(tzinfo=bc.MOSCOW)
+        except Exception:
             continue
-        out.append(a)
+        if dt - timedelta(hours=24) <= now < dt:
+            out.append(a)
     return out
 
 
@@ -1997,7 +2021,7 @@ async def _chain_bonus_spend(st, ctx):
 
 
 async def _chain_reminders(st, ctx):
-    """Напоминания: завтрашняя запись попадает в список повторного подтверждения."""
+    """Напоминание ровно за 24 часа: наступило время — запись в списке; раньше/после — нет."""
     cl = _st_client(st, ST_CHAT_B, 'Пётр Тестовый')
     _, svc = _st_first_service(st)
     a = {'id': 'st-r1', 'date': bc.shift_ds(bc.now_ds(), 1), 'start': '17:00', 'dur': 30,
@@ -2005,9 +2029,41 @@ async def _chain_reminders(st, ctx):
          'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0, 'source': 'bot',
          'tg': ST_CHAT_B, 'remind2h': False, 'notified': True}
     st['appointments'].append(a)
-    if a not in remind1d_list(bc.shift_ds(bc.now_ds(), 1)):
-        return False, 'завтрашняя запись не попала в напоминание-сутки'
-    return True, 'напоминание-сутки видит новую запись'
+    at = datetime.strptime('%s 17:00' % a['date'], '%Y-%m-%d %H:%M').replace(tzinfo=bc.MOSCOW)
+    if a not in remind24_list(at - timedelta(hours=23)):
+        return False, 'запись не попала в напоминание за 24ч (время наступило)'
+    if a in remind24_list(at - timedelta(hours=26)):
+        return False, 'напоминание ушло раньше, чем за 24ч'
+    if a in remind24_list(at + timedelta(hours=1)):
+        return False, 'напоминание ушло после визита'
+    return True, 'напоминание за 24ч срабатывает точно (17:00 накануне для визита 17:00)'
+
+
+async def _chain_feedback(st, ctx):
+    """Отзыв после визита: done-запись получает опрос ровно один раз, ответ сохраняется."""
+    cl = _st_client(st, ST_CHAT_B, 'Пётр Тестовый')
+    _, svc = _st_first_service(st)
+    a = {'id': 'st-fb1', 'date': bc.now_ds(), 'start': '17:00', 'dur': 30,
+         'serviceId': svc['id'] if svc else 'x', 'price': 1000, 'status': 'done', 'note': '',
+         'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0, 'source': 'bot',
+         'tg': ST_CHAT_B, 'remind2h': False, 'remind1d': True, 'notified': True, 'feedback': ''}
+    st['appointments'].append(a)
+    before = len(ctx['inbox'])
+    await maybe_feedback(a)
+    if len(ctx['inbox']) <= before:
+        return False, 'опрос после визита не отправлен'
+    if a.get('feedback') != 'asked':
+        return False, 'флаг feedback не стал asked'
+    before = len(ctx['inbox'])
+    await maybe_feedback(a)
+    if len(ctx['inbox']) > before:
+        return False, 'опрос отправлен повторно (дубль)'
+    await fb_apply(a, 'bad')
+    if a.get('feedback') != 'bad':
+        return False, 'ответ клиента не сохранился'
+    if not any('Отзыв' in x for x in ctx['admins']):
+        return False, 'админ не получил отзыв'
+    return True, 'опрос после визита уходит ровно один раз, ответ сохраняется'
 
 
 async def _chain_invite(st, ctx):
@@ -2086,6 +2142,7 @@ SELFTEST_CHAINS = [
     ('Техподдержка', _chain_support),
     ('Защита от поломок', _chain_bad_input),
     ('Живая база', _chain_live_data),
+    ('Отзыв после визита', _chain_feedback),
 ]
 
 
@@ -2096,7 +2153,7 @@ async def run_selftest():
     real_bot = bot
     st_g = ('bot', 'STATE', 'sb_upsert_one', 'refresh', 'send_admin', 'send_support',
             'notify_fail', 'open_ticket', 'PENDING', 'KNOWN_APPTS', 'KNOWN_STATUS',
-            'SUPPORT_CHAT_ID', 'SUPPORT_LAST')
+            'FEEDBACK_ASKED', 'SUPPORT_CHAT_ID', 'SUPPORT_LAST')
     saved = {k: globals()[k] for k in st_g}
     st = {
         'services': copy.deepcopy(saved['STATE'].get('services') or []),
@@ -2130,6 +2187,7 @@ async def run_selftest():
         'bot': fake_bot, 'STATE': st, 'sb_upsert_one': fake_upsert, 'refresh': fake_refresh,
         'send_admin': fake_admin, 'send_support': fake_support, 'notify_fail': fake_fail,
         'open_ticket': fake_ticket, 'PENDING': {}, 'KNOWN_APPTS': set(), 'KNOWN_STATUS': {},
+        'FEEDBACK_ASKED': set(),
         'SUPPORT_CHAT_ID': ST_CHAT_B,
     })
 
@@ -2362,6 +2420,53 @@ async def mark_notified(a):
         log.warning('не удалось пометить notified: %s', ue)
 
 
+FEEDBACK_ASKED = set()
+
+
+async def maybe_feedback(a):
+    """Отзыв после визита: при статусе done — спросить клиента, понравилось ли.
+    Флаг — в поле feedback записи: '' — не спрашивали, 'asked' — опрос отправлен,
+    'good'/'bad' — ответ клиента. Опрос только свежим визитам (сегодня/вчера).
+    Текст сообщения временный — финальный текст в отложенных (составить отдельно)."""
+    if a.get('status') != 'done' or a.get('feedback') or not a.get('tg'):
+        return
+    if a.get('date') and a['date'] < bc.shift_ds(bc.now_ds(), -1):
+        return
+    aid = a.get('id') or ''
+    if aid in FEEDBACK_ASKED:
+        return
+    FEEDBACK_ASKED.add(aid)
+    a['feedback'] = 'asked'
+    try:
+        await sb_upsert_one('appointments', a)
+    except Exception as ue:
+        log.warning('не удалось пометить feedback asked: %s', ue)
+    try:
+        await bot.send_message(a['tg'],
+                               'Спасибо, что были! Понравилось ли всё? 👇',
+                               reply_markup=kb([[InlineKeyboardButton(text='👍 Понравилось', callback_data='fb:good:' + aid),
+                                                 InlineKeyboardButton(text='👎 Не очень', callback_data='fb:bad:' + aid)]]))
+        await log_event('bot', 'feedback_asked', 'опрос после визита: %s %s' % (a.get('date'), a.get('start')))
+    except Exception as e:
+        log.warning('опрос после визита не доставлен: %s', e)
+
+
+async def fb_apply(a, val):
+    """Сохранить ответ клиента на опрос после визита и показать его админу."""
+    a['feedback'] = val
+    try:
+        await sb_upsert_one('appointments', a)
+    except Exception as ue:
+        log.warning('не удалось сохранить отзыв: %s', ue)
+    cl = find_client(a.get('clientId'))
+    svc = next((s for s in STATE['services'] if s.get('id') == a.get('serviceId')), None)
+    await send_admin('%s Отзыв: %s — %s, %s, %s'
+                     % ('👍' if val == 'good' else '👎',
+                        'понравилось' if val == 'good' else 'не очень',
+                        (cl or {}).get('name') or '?', (svc or {}).get('name') or '?',
+                        bc.fmt_day(a.get('date') or '')))
+
+
 async def watch_pass(first=False):
     await refresh()
     now_d = bc.now_ds()
@@ -2386,6 +2491,8 @@ async def watch_pass(first=False):
             await send_admin('❌ Запись отменена (панель): %s, %s — %s'
                              % (bc.fmt_day(a.get('date') or ''), a.get('start') or '',
                                 (svc or {}).get('name') or '?'))
+        if st == 'done':
+            await maybe_feedback(a)
 
 
 async def appts_watch_loop():
@@ -2427,19 +2534,22 @@ async def reminders_loop():
                         await log_event('bot', 'reminder2h', 'напоминание 2ч: %s %s' % (a.get('date'), a.get('start')))
                     except Exception as e:
                         log.warning('напоминание не доставлено: %s', e)
-            for a in remind1d_list(bc.shift_ds(today, 1)):
+            # П.5-замена: напоминание ровно за 24 часа (визит - 24ч), а не в начале дня накануне.
+            for a in remind24_list(now):
                 svc = find_service(a.get('serviceId'))
+                when = 'Завтра в %s' % a.get('start') if a.get('date') == bc.shift_ds(today, 1) \
+                    else '%s в %s' % (a.get('date'), a.get('start'))
                 try:
                     await bot.send_message(a['tg'],
-                                           '⏰ Завтра в %s — <b>%s</b>.\nПодтвердите, что время Вам подходит 👇'
-                                           % (a.get('start'), (svc or {}).get('name') or 'запись'),
+                                           '⏰ %s — <b>%s</b>.\nПодтвердите, что время Вам подходит 👇'
+                                           % (when, (svc or {}).get('name') or 'запись'),
                                            reply_markup=kb([[InlineKeyboardButton(text='✅ Подтверждаю', callback_data='ok:' + a['id']),
                                                              InlineKeyboardButton(text='🚫 Не смогу', callback_data='no:' + a['id'])]]))
                     a['remind1d'] = True
                     await sb_upsert_one('appointments', a)
-                    await log_event('bot', 'reminder1d', 'напоминание сутки: %s %s' % (a.get('date'), a.get('start')))
+                    await log_event('bot', 'reminder1d', 'напоминание 24ч: %s %s' % (a.get('date'), a.get('start')))
                 except Exception as e:
-                    log.warning('напоминание-сутки не доставлено: %s', e)
+                    log.warning('напоминание-24ч не доставлено: %s', e)
         except Exception as e:
             log.warning('reminders: %s', e)
             await notify_fail('reminders', e)
