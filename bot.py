@@ -663,6 +663,9 @@ async def cmd_start(m: Message, state: FSMContext):
 
 @dp.message(Command('id'))
 async def cmd_id(m: Message):
+    # П.10-докрутка 14.12: /id отвечает только админу и поддержке — у клиентов только /start.
+    if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
+        return
     await m.answer('Ваш chat id (для уведомлений администратору):\n<code>%s</code>' % m.chat.id)
 
 
@@ -2665,9 +2668,11 @@ async def keep_alive_loop(interval: float = KEEPALIVE_INTERVAL):
 
 async def setup_commands():
     """П.10: меню команд Telegram (подсказки при вводе «/»)."""
-    common = [BotCommand(command='start', description='Открыть меню'),
-              BotCommand(command='id', description='Показать ID чата')]
-    admin = common + [
+    # П.10-докрутка 14.12: обычным клиентам в меню только /start; /id — только админу и поддержке.
+    common = [BotCommand(command='start', description='Открыть меню')]
+    admin = [
+        BotCommand(command='start', description='Открыть меню'),
+        BotCommand(command='id', description='Показать ID чата'),
         BotCommand(command='diag', description='Диагностика бота и базы'),
         BotCommand(command='selftest', description='Самопроверка всех цепочек'),
         BotCommand(command='backup', description='Бэкап в чат и на Диск'),
