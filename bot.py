@@ -248,6 +248,7 @@ async def send_support(text):
 SUPPORT_LAST = {}  # кто последним задал вопрос в поддержку: chat_id клиента
 LAST_ALERTS = {}
 ALERT_COOLDOWN = 600  # одинаковый сбой — не чаще раза в 10 минут
+TESTFAIL_ARMED = False  # /testfail: взведённая «мина» — watch_pass уронится настоящей ошибкой
 
 
 def alert_due(key):
@@ -258,9 +259,9 @@ def alert_due(key):
     return True
 
 
-async def notify_fail(source, err):
-    """Критический сбой: уведомление админу и в поддержку."""
-    if not alert_due('%s:%s' % (source, type(err).__name__)):
+async def notify_fail(source, err, force=False):
+    """Критический сбой: уведомление админу и в поддержку. force=True — ручная проверка без кулдауна."""
+    if not force and not alert_due('%s:%s' % (source, type(err).__name__)):
         return
     txt = '🚨 Сбой бота [%s]: %s: %s' % (source, type(err).__name__, err)
     await log_event('bot', 'fail', txt)
@@ -2129,6 +2130,43 @@ async def _chain_live_data(st, ctx):
     return True, 'услуг: %d, настройки на месте, дни вычисляются' % len(real_state['services'])
 
 
+async def _chain_manual(st, ctx):
+    """П.11/12: ручные команды — справочник, предпросмотр напоминаний, живой тест сбоя."""
+    old_admin = ADMIN_CHAT_ID
+    globals()['ADMIN_CHAT_ID'] = ST_CHAT_B
+    try:
+        cl = _st_client(st, ST_CHAT_B, 'Пётр Тестовый')
+        _, svc = _st_first_service(st)
+        await cmd_manual(_STMessage(ST_CHAT_B, '/manual', ctx['inbox']))
+        if not any((t or '').startswith('🧪 Ручные проверки') for _, t in ctx['inbox']):
+            return False, 'справочник /manual не отправлен'
+        now = datetime.now(bc.MOSCOW)
+        h = now + timedelta(minutes=30)
+        start = '%02d:%02d' % (h.hour, h.minute)
+        before = len(ctx['inbox'])
+        st.setdefault('appointments', []).append({
+            'id': 'st-rm1', 'date': bc.now_ds(), 'start': start, 'dur': 30,
+            'serviceId': svc['id'] if svc else 'x', 'price': 1000, 'status': 'new', 'note': '',
+            'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0, 'source': 'bot',
+            'tg': ST_CHAT_B, 'remind2h': False, 'remind1d': False, 'notified': False, 'feedback': ''})
+        await cmd_remindnow(_STMessage(ST_CHAT_B, '/remindnow', ctx['inbox']))
+        if not any(start in (t or '') for _, t in ctx['inbox'][before:]):
+            return False, 'предпросмотр напоминаний не показал запись'
+        before_f = len(ctx['fails'])
+        await cmd_testfail(_STMessage(ST_CHAT_B, '/testfail', ctx['inbox']))
+        # один проход дозора: контрольная часть ловит ошибку как настоящую (как в appts_watch_loop)
+        try:
+            await watch_pass()
+        except Exception as e:
+            if alert_due('watch:%s' % type(e).__name__):
+                await notify_fail('watch', e)
+        if not any(k == 'watch' and isinstance(e, RuntimeError) for k, e in ctx['fails'][before_f:]):
+            return False, 'контроль не поймал тестовый сбой'
+        return True, 'справочник, напоминания и тест сбоя работают вручную'
+    finally:
+        globals()['ADMIN_CHAT_ID'] = old_admin
+
+
 SELFTEST_CHAINS = [
     ('Реестр кнопок и состояний', _chain_registry),
     ('Запись от начала до конца', _chain_booking),
@@ -2143,6 +2181,7 @@ SELFTEST_CHAINS = [
     ('Защита от поломок', _chain_bad_input),
     ('Живая база', _chain_live_data),
     ('Отзыв после визита', _chain_feedback),
+    ('Ручные команды', _chain_manual),
 ]
 
 
@@ -2174,7 +2213,7 @@ async def run_selftest():
     async def fake_support(text):
         admins.append('[поддержка] ' + text)
 
-    async def fake_fail(kind, e):
+    async def fake_fail(kind, e, force=False):
         fails.append((kind, e))
 
     async def fake_refresh():
@@ -2187,7 +2226,7 @@ async def run_selftest():
         'bot': fake_bot, 'STATE': st, 'sb_upsert_one': fake_upsert, 'refresh': fake_refresh,
         'send_admin': fake_admin, 'send_support': fake_support, 'notify_fail': fake_fail,
         'open_ticket': fake_ticket, 'PENDING': {}, 'KNOWN_APPTS': set(), 'KNOWN_STATUS': {},
-        'FEEDBACK_ASKED': set(),
+        'FEEDBACK_ASKED': set(), 'TESTFAIL_ARMED': False,
         'SUPPORT_CHAT_ID': ST_CHAT_B,
     })
 
@@ -2468,6 +2507,10 @@ async def fb_apply(a, val):
 
 
 async def watch_pass(first=False):
+    global TESTFAIL_ARMED
+    if TESTFAIL_ARMED and not first:
+        TESTFAIL_ARMED = False
+        raise RuntimeError('Тестовая проверка /testfail: настоящая ошибка в обходе записей')
     await refresh()
     now_d = bc.now_ds()
     for a in list(STATE['appointments']):
@@ -2667,6 +2710,91 @@ async def cmd_tickets(m: Message):
     await m.answer('\n'.join(lines))
 
 
+@dp.message(Command('testfail', ignore_case=True))
+async def cmd_testfail(m: Message):
+    """П.12: настоящая проверка «🚨 Сбой бота»: обход записей уронится реальной ошибкой,
+    контрольная часть поймает её как обычный сбой (с кулдауном 10 минут)."""
+    if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
+        return
+    global TESTFAIL_ARMED
+    TESTFAIL_ARMED = True
+    await m.answer('🧪 Взведено: следующий обход записей уронится настоящей ошибкой.\n'
+                   'В течение минуты в чат поддержки и тебе прилетит «🚨 Сбой бота [watch]» — ровно так, как при реальном сбое.\n'
+                   'Повторная проверка сработает не раньше чем через 10 минут — защита от спама, как у настоящих ошибок.')
+
+
+MANUAL_TXT = (
+    '🧪 Ручные проверки — что и как проверить\n\n'
+    '1️⃣ Живость\n'
+    '• /diag — база, пинги, фоновые задачи, поддержка. Ожидание: все секции ✅\n'
+    '• /selftest — самопроверка всех цепочек бота. Ожидание: ✅ у всех\n'
+    '• /testfail — живая проверка «🚨 Сбой бота»: обход записей уронится настоящей ошибкой, уведомление придёт в течение минуты\n\n'
+    '2️⃣ Записи\n'
+    '• /check — записи на сегодня и завтра + кандидаты на приглашение\n'
+    '• Панель → «Все записи»: фильтры, сортировка, группировка по дням, клик → карточка записи и клиента\n\n'
+    '3️⃣ Запись клиентом (полный путь)\n'
+    '• /start → ✨ Записаться → услуга → день → время → имя и телефон → подтверждение\n'
+    '• Ожидание: запись появилась в /check, тебе прилетело уведомление\n\n'
+    '4️⃣ Напоминания\n'
+    '• /remindnow — кому уйдут напоминания прямо сейчас (за 24ч и за 2ч). Только предпросмотр, без отправки\n\n'
+    '5️⃣ Отзывы после визита\n'
+    '• Пометь визит выполненным в панели → клиент получит опрос 👍/👎 → ответ сохранится, тебе прилетит отзыв\n\n'
+    '6️⃣ Бонусы\n'
+    '• У клиента с балансом подтверди запись → появится меню списания (лимит 15%)\n\n'
+    '7️⃣ Поддержка\n'
+    '• Клиент пишет в техподдержку → тикет открыт → ответь обычным текстом → клиент получит ответ\n'
+    '• /tickets — открытые чаты, /done N — закрыть\n\n'
+    '8️⃣ Бэкапы\n'
+    '• /backup — дамп в чат + копия на Яндекс Диск\n\n'
+    'Регулярность: /diag и /selftest сами крутятся каждые 10 минут. Остальное — когда нужно.')
+
+
+@dp.message(Command('manual', ignore_case=True))
+async def cmd_manual(m: Message):
+    """П.11: справочник ручных проверок всех функций по шагам."""
+    if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
+        return
+    await m.answer(MANUAL_TXT)
+
+
+@dp.message(Command('remindnow', ignore_case=True))
+async def cmd_remindnow(m: Message):
+    """П.11: предпросмотр напоминаний — кому уйдут прямо сейчас (без отправки)."""
+    if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
+        return
+    now = datetime.now(bc.MOSCOW)
+    d24 = remind24_list(now)
+    d2 = []
+    for a in STATE['appointments']:
+        if a.get('remind2h') or a.get('status') not in ('new', 'confirmed') or not a.get('tg'):
+            continue
+        try:
+            dt = datetime.strptime('%s %s' % (a['date'], a['start']), '%Y-%m-%d %H:%M').replace(tzinfo=bc.MOSCOW)
+        except Exception:
+            continue
+        if 0 < (dt - now).total_seconds() <= 7200:
+            d2.append(a)
+
+    def row(a, mark):
+        cl = find_client(a.get('clientId'))
+        svc = find_service(a.get('serviceId'))
+        return '%s %s · %s — %s %s' % (mark, (cl or {}).get('name') or '?', (svc or {}).get('name') or '?',
+                                       a.get('date'), a.get('start'))
+    lines = ['🔔 Предпросмотр напоминаний (без отправки):', '']
+    if d24:
+        lines.append('⏰ За 24 часа (уйдут в ближайшие 5 мин):')
+        lines += [row(a, '•') for a in d24]
+    if d2:
+        lines.append('')
+        lines.append('🔔 За 2 часа (уйдут в ближайшие 5 мин):')
+        lines += [row(a, '•') for a in d2]
+    if not d24 and not d2:
+        lines.append('Сейчас никому не уходит — ближайшие напоминания смотри в /check.')
+    lines.append('')
+    lines.append('ℹ️ Это только предпросмотр: сами напоминания отправит автоматика.')
+    await m.answer('\n'.join(lines))
+
+
 @dp.message(Command('helpsup', ignore_case=True))
 async def cmd_helpsup(m: Message):
     if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
@@ -2678,7 +2806,10 @@ async def cmd_helpsup(m: Message):
                    '/done [номер] — закрыть чат (без номера — последний активный); /close — синоним\n'
                    '/check — кандидаты на возвращение, с кнопками отправки\n'
                    '/id — узнать chat id\n'
-                   '/helpsup — этот список\n\n'
+                   '/helpsup — этот список\n'
+                   '/manual — ручные проверки всех функций по шагам\n'
+                   '/remindnow — кому уйдут напоминания прямо сейчас\n'
+                   '/testfail — живая проверка «🚨 Сбой бота»: настоящая ошибка в обходе записей, уведомление в течение минуты\n\n'
                    'Ответ клиенту: напиши обычным текстом в этом чате — уйдёт в его открытый чат поддержки.\n\n'
                    'Если бот сломается — здесь появится «🚨 Сбой бота» с деталями.')
 
@@ -2791,6 +2922,9 @@ async def setup_commands():
         BotCommand(command='close', description='Закрыть чат поддержки №N'),
         BotCommand(command='tickets', description='Открытые чаты поддержки'),
         BotCommand(command='helpsup', description='Справка команд поддержки'),
+        BotCommand(command='manual', description='Ручные проверки по шагам'),
+        BotCommand(command='remindnow', description='Напоминания: предпросмотр'),
+        BotCommand(command='testfail', description='Тест «Сбой бота»'),
     ]
     try:
         await bot.set_my_commands(common)
