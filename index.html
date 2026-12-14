@@ -1853,13 +1853,7 @@ document.getElementById('rec-sort').addEventListener('change',recRender);
 document.getElementById('rec-body').addEventListener('click',function(e){
   var r=e.target.closest('.rec-row');
   if(!r||!r.dataset.id)return;
-  var a=state.appointments.filter(function(x){return x&&x.id===r.dataset.id;})[0];
-  if(!a||!a.clientId)return;
-  var c=byId(a.clientId,state.clients);
-  if(!c)return;
-  selectedClientId=c.id;
-  var tb=document.querySelector('button.tab[data-tab="clients"]');
-  if(tb)tb.click();else renderClients();
+  openApptModal(r.dataset.id);
 });
 
 
@@ -1916,7 +1910,7 @@ document.addEventListener('keydown',function(e){
 });
 
 // ---------- init ----------
-function renderAll(){renderCalendar();renderClients();renderServices();renderReports();renderSettings();}
+function renderAll(){renderCalendar();renderClients();renderServices();renderReports();renderSettings();recRender();}
 load();renderAll();try{if(typeof syncRun==='function')syncRun('start');}catch(e){}
 </script>
 </body>
