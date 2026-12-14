@@ -437,6 +437,22 @@ main{max-width:1080px;margin:0 auto;padding:28px 20px 80px}
   </div>
 </div>
 
+<div class="overlay hidden" id="modal-support">
+  <div class="modal" style="max-width:560px">
+    <h2>Support</h2>
+    <p class="hint" style="margin-top:2px">Журнал событий: записи, статусы, напоминания, сбои — из бота и с сайта.</p>
+    <div class="sup-chips">
+      <button class="chip active" data-sf="all">Все</button>
+      <button class="chip" data-sf="bot">Бот</button>
+      <button class="chip" data-sf="web">Сайт</button>
+      <button class="btn ghost small" id="sup-refresh" style="margin-left:auto">Обновить</button>
+    </div>
+    <div id="sup-info" class="hint" style="margin:0 0 6px"></div>
+    <div id="sup-body"></div>
+    <div style="margin-top:14px;text-align:right"><button class="btn ghost" id="sup-close">Закрыть</button></div>
+  </div>
+</div>
+
 <script>
 'use strict';
 var LS_KEY='browcrm_v1';
@@ -515,12 +531,12 @@ function syncRun(reason){
   p.then(function(){
     lss(SB_SNAP,JSON.stringify(snapOf()));
     var _dc=0;SB_TABLES.forEach(function(t){var dd=(typeof delta==='object'&&delta)?delta[t]:null;if(dd)_dc+=(dd.up?dd.up.length:0)+(dd.del?dd.del.length:0);});
-    try{webLog('sync_ok','синхронизировано'+(_dc?' — изменений: '+_dc:''));}catch(_e){}
+    try{supLog('sync_ok','синхронизировано'+(_dc?' — изменений: '+_dc:''));}catch(_e){}
     syncBusy=false;syncBadge('синхронизировано');
     if(syncPending){syncPending=false;queueSync();}
   }).catch(function(e){
     syncBusy=false;if(String(e).indexOf('401')>=0){lss(SB_AKEY,'');syncBadge('код не подошёл');}else{syncBadge('офлайн');}
-    try{webLog('sync_fail','ошибка синхронизации: '+String(e).slice(0,150));}catch(_e){}
+    try{supLog('sync_fail','ошибка синхронизации: '+String(e).slice(0,150));}catch(_e){}
     if(syncPending){syncPending=false;queueSync();}
     setTimeout(function(){if(!syncBusy)syncRun('retry');},60000);
   });
@@ -1760,21 +1776,5 @@ document.addEventListener('keydown',function(e){
 function renderAll(){renderCalendar();renderClients();renderServices();renderReports();renderSettings();}
 load();renderAll();try{if(typeof syncRun==='function')syncRun('start');}catch(e){}
 </script>
-<div class="overlay hidden" id="modal-support">
-  <div class="modal" style="max-width:560px">
-    <h2>Support</h2>
-    <p class="hint" style="margin-top:2px">Журнал событий: записи, статусы, напоминания, сбои — из бота и с сайта.</p>
-    <div class="sup-chips">
-      <button class="chip active" data-sf="all">Все</button>
-      <button class="chip" data-sf="bot">Бот</button>
-      <button class="chip" data-sf="web">Сайт</button>
-      <button class="btn ghost small" id="sup-refresh" style="margin-left:auto">Обновить</button>
-    </div>
-    <div id="sup-info" class="hint" style="margin:0 0 6px"></div>
-    <div id="sup-body"></div>
-    <div style="margin-top:14px;text-align:right"><button class="btn ghost" id="sup-close">Закрыть</button></div>
-  </div>
-</div>
 </body>
-</html>
 </html>
