@@ -50,7 +50,13 @@ HTTP = None
 bot = None
 dp = Dispatcher(storage=MemoryStorage())
 LAST_REFRESH = 0  # время последнего успешного refresh()
-TASKS = {}  # фоновые задачи: reminders / invites / watch / keepalive
+TASKS = {}  # фоновые задачи: reminders / invites / watch / keepalive / pingwatch
+LAST_EXTERNAL_PING = 0.0  # последний внешний запрос к health-check (cron-job.org / браузер)
+LAST_SELF_PING = 0.0  # последний собственный пинг (страховка внутри бота)
+PING_WARN_AT = 13 * 60  # сек без внешнего пинга -> предупреждение в поддержку
+PING_WARN_COOLDOWN = 3600  # предупреждения о пинге не чаще раза в час
+PING_LAST_WARN = 0.0
+BOOT_TS = time.time()  # время старта процесса — для аптайма в /diag
 
 
 # ---------------- Supabase ----------------
@@ -248,7 +254,7 @@ async def notify_fail(source, err):
     await send_support(txt)
 
 
-# ---------------- чаты поддержки (v18) ----------------
+# ---------------- чаты поддержки ----------------
 
 async def tickets_rows():
     try:
@@ -1286,8 +1292,8 @@ async def invites_loop():
 async def cmd_diag(m: Message):
     if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
         return
-    await m.answer('🧪 Запускаю самодиагностику...')
-    lines = ['🧪 Самодиагностика бота']
+    await m.answer('🩺 Запускаю диагностику...')
+    lines = ['🩺 Диагностика бота']
     ok_all = True
     db_ok = True
     counts = {}
@@ -1310,8 +1316,29 @@ async def cmd_diag(m: Message):
         lines.append('2️⃣ Синхронизация: ❌ успешный refresh ещё не зафиксирован')
     else:
         lines.append('2️⃣ Синхронизация: ⚠️ база недоступна — бот работает на старых данных')
+    now_ts = time.time()
+    def _ago(ts):
+        if not ts:
+            return 'ещё не было'
+        secs = max(0, int(now_ts - ts))
+        return 'только что' if secs < 60 else '%d мин назад' % (secs // 60)
+    alive = []
+    if LAST_EXTERNAL_PING:
+        gap = now_ts - LAST_EXTERNAL_PING
+        alive.append('%s внешний пинг: %s' % ('✅' if gap <= PING_WARN_AT else '⚠️', _ago(LAST_EXTERNAL_PING)))
+        if gap > PING_WARN_AT:
+            ok_all = False
+    elif now_ts - BOOT_TS > PING_WARN_AT:
+        alive.append('⚠️ внешний пинг: ещё не приходил (cron-job.org)')
+        ok_all = False
+    else:
+        alive.append('❔ внешний пинг: ждём первый пинг (cron-job.org)')
+    alive.append('%s самопинг: %s' % ('✅' if LAST_SELF_PING else '❔', _ago(LAST_SELF_PING)))
+    lines.append('3️⃣ Живость (контроль простоя):')
+    lines.append('   ' + ' · '.join(alive))
     parts = []
-    for key, name in (('reminders', 'напоминания'), ('invites', 'возвращение клиентов'), ('watch', 'дозор записей')):
+    for key, name in (('reminders', 'напоминания'), ('invites', 'возвращение клиентов'),
+                      ('watch', 'дозор записей'), ('keepalive', 'самопинг'), ('pingwatch', 'сторож пингов')):
         t = TASKS.get(key)
         if t is None:
             parts.append('⚠️ %s: не запущена' % name)
@@ -1322,22 +1349,22 @@ async def cmd_diag(m: Message):
             ok_all = False
         else:
             parts.append('✅ %s' % name)
-    lines.append('3️⃣ Фоновые задачи: ' + ' · '.join(parts))
+    lines.append('4️⃣ Фоновые задачи: ' + ' · '.join(parts))
     if not SUPPORT_CHAT_ID:
         ok_all = False
-        lines.append('4️⃣ Поддержка: ❌ не настроена (запросы пойдут админу)')
+        lines.append('5️⃣ Поддержка: ❌ не настроена (запросы пойдут админу)')
     elif SUPPORT_CHAT_ID == ADMIN_CHAT_ID:
-        lines.append('4️⃣ Поддержка: ⚠️ совпадает с админом (id %s) — проверь SUPPORT_CHAT_ID' % SUPPORT_CHAT_ID)
+        lines.append('5️⃣ Поддержка: ⚠️ совпадает с админом (id %s) — проверь SUPPORT_CHAT_ID' % SUPPORT_CHAT_ID)
     else:
         try:
             await bot.send_message(SUPPORT_CHAT_ID,
                                    '🧪 Проверка доставки — тест самодиагностики. Если видите это, канал работает.')
-            lines.append('4️⃣ Поддержка: ✅ настроена (id %s), тест доставки отправлен — проверьте, что сообщение пришло'
+            lines.append('5️⃣ Поддержка: ✅ настроена (id %s), тест доставки отправлен — проверьте, что сообщение пришло'
                          % SUPPORT_CHAT_ID)
         except Exception as e:
             ok_all = False
-            lines.append('4️⃣ Поддержка: ❌ доставка не удалась: %s: %s' % (type(e).__name__, str(e)[:120]))
-    lines.append('5️⃣ Админ: id %s (отчёт продублирован в поддержку)' % ADMIN_CHAT_ID)
+            lines.append('5️⃣ Поддержка: ❌ доставка не удалась: %s: %s' % (type(e).__name__, str(e)[:120]))
+    lines.append('6️⃣ Админ: id %s (отчёт продублирован в поддержку)' % ADMIN_CHAT_ID)
     now_msk = datetime.now(timezone(timedelta(hours=3)))
     lines.append('🕐 Время бота: %s МСК' % now_msk.strftime('%H:%M:%S, %d.%m.%Y'))
     lines.append('')
@@ -1521,8 +1548,45 @@ async def reminders_loop():
         await asyncio.sleep(300)
 
 
+# ---------------- сторож внешнего пинга (Patch v1.1.8) ----------------
+
+
+async def ping_watch_loop(interval: float = 60):
+    """Следит за внешними пингами (cron-job.org). Если более PING_WARN_AT секунд внешнего
+    пинга не было — предупреждение в чат поддержки (не чаще PING_WARN_COOLDOWN)."""
+    global PING_LAST_WARN
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            if not LAST_EXTERNAL_PING:
+                if time.time() - BOOT_TS > 20 * 60 and time.time() - PING_LAST_WARN > PING_WARN_COOLDOWN:
+                    PING_LAST_WARN = time.time()
+                    await send_support('⚠️ Ошибка пинга cron-job: внешний пинг ещё ни разу не приходил.\n'
+                                       'Проверь cron-job.org: включён ли кронджоб, URL и расписание.\n'
+                                       'Самопинг пока держит сервис, но не заменяет внешний пингер.')
+                    await notify_fail('cronjob', RuntimeError('внешний пинг не приходил ни разу за 20 мин'))
+                continue
+            gap = time.time() - LAST_EXTERNAL_PING
+            if gap > PING_WARN_AT and time.time() - PING_LAST_WARN > PING_WARN_COOLDOWN:
+                PING_LAST_WARN = time.time()
+                await send_support('⚠️ Ошибка пинга cron-job: внешний пинг не приходит уже %d минут.\n'
+                                   'Проверь cron-job.org — кронджоб мог отключиться.\n'
+                                   'Пока работает самопинг-страховка, но она не заменяет внешний пингер.'
+                                   % int(gap // 60))
+                await notify_fail('cronjob', RuntimeError('внешний пинг молчит %d с' % int(gap)))
+        except Exception as e:
+            log.warning('ping_watch: %s', e)
+
+
 # ---------------- health-check ----------------
 async def health(request):
+    """health-check: считаем входящие пинги. Собственный пинг (страховка) помечен
+    заголовком X-Kultura-Ping: self; все прочие считаются внешними (cron-job.org, браузер)."""
+    global LAST_SELF_PING, LAST_EXTERNAL_PING
+    if request.headers.get('X-Kultura-Ping') == 'self':
+        LAST_SELF_PING = time.time()
+    else:
+        LAST_EXTERNAL_PING = time.time()
     return web.Response(text='ok')
 
 
@@ -1537,7 +1601,7 @@ async def start_http():
     log.info('health-check на порту %d', port)
 
 
-# ---------------- поддержка: чаты (v18) ----------------
+# ---------------- поддержка: чаты ----------------
 
 @dp.message(Command('done'))
 async def cmd_done(m: Message):
@@ -1692,7 +1756,7 @@ async def keep_alive_loop(interval: float = KEEPALIVE_INTERVAL):
         return
     while True:
         try:
-            async with HTTP.get(url + '/') as resp:
+            async with HTTP.get(url + '/', headers={'X-Kultura-Ping': 'self'}) as resp:
                 log.info('самопинг: %s -> %s', url, resp.status)
         except Exception as e:
             log.warning('самопинг не прошёл: %r', e)
@@ -1720,6 +1784,7 @@ async def main():
         'invites': asyncio.create_task(invites_loop()),
         'watch': asyncio.create_task(appts_watch_loop()),
         'keepalive': asyncio.create_task(keep_alive_loop()),
+        'pingwatch': asyncio.create_task(ping_watch_loop()),
     }
     try:
         uname = (await bot.get_me()).username
@@ -1730,7 +1795,7 @@ async def main():
             sup_note = 'настроена'
         else:
             sup_note = 'НЕ настроена (запросы пойдут сюда)'
-        start_msg = ('🟢 Бот запущен · @%s · v18\nПоддержка: %s · Дозор записей: активен'
+        start_msg = ('🟢 Бот запущен · @%s · Patch v1.1.8\nПоддержка: %s · Дозор записей: активен'
                      % (uname, sup_note))
         await send_admin(start_msg)
         if SUPPORT_CHAT_ID and SUPPORT_CHAT_ID != ADMIN_CHAT_ID:
