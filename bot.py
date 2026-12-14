@@ -103,6 +103,16 @@ def uid():
     return b36(int(time.time() * 1000)) + ''.join(random.choice('0123456789abcdefghijklmnopqrstuvwxyz') for _ in range(5))
 
 
+async def log_event(src, ev, msg):
+    """Событие в таблицу logs (src='bot'). Не роняет бота при сбое."""
+    try:
+        rec = {'id': uid(), 'ts': datetime.now(bc.MOSCOW).isoformat(timespec='milliseconds'),
+               'src': src, 'type': ev, 'msg': msg}
+        await sb_upsert_one('logs', rec)
+    except Exception:
+        pass
+
+
 async def refresh():
     try:
         cl = await sb_get('clients')
@@ -251,6 +261,7 @@ async def notify_fail(source, err):
     if not alert_due('%s:%s' % (source, type(err).__name__)):
         return
     txt = '🚨 Сбой бота [%s]: %s: %s' % (source, type(err).__name__, err)
+    await log_event('bot', 'fail', txt)
     await send_admin(txt)
     await send_support(txt)
 
@@ -292,6 +303,7 @@ async def open_ticket(client_id):
          'created_at': bc.now_ds(), 'updated_at': bc.now_ds()}
     try:
         await sb_upsert_one('support_tickets', t)
+        await log_event('bot', 'ticket_open', 'открыт тикет #%s' % n)
     except Exception as e:
         log.warning('не удалось создать тикет: %s', e)
         return None, False
@@ -303,6 +315,7 @@ async def close_ticket(t):
     t['closed_at'] = bc.now_ds()
     t['updated_at'] = bc.now_ds()
     await sb_upsert_one('support_tickets', t)
+    await log_event('bot', 'ticket_close', 'закрыт тикет #%s' % ticket_num(t))
 
 
 def open_tickets_sorted(rows):
@@ -546,6 +559,7 @@ async def do_create(chat):
         'source': 'bot', 'tg': chat, 'remind2h': False, 'notified': True,
     }
     await sb_upsert_one('appointments', appt)
+    await log_event('bot', 'appt_create', 'новая запись: %s — %s %s %s' % ((cl or {}).get('name') or '?', (svc or {}).get('name') or '?', appt.get('date'), appt.get('start')))
     STATE['appointments'].append(appt)
     KNOWN_APPTS.add(appt['id'])
     KNOWN_STATUS[appt['id']] = 'new'
@@ -585,6 +599,7 @@ async def set_status(c, appt_id, status, word):
         await c.answer('Не получилось, попробуйте ещё раз', show_alert=True)
         return
     svc = find_service(appt.get('serviceId'))
+    await log_event('bot', 'appt_status', '%s -> %s: %s %s' % (old_st, status, appt.get('date'), appt.get('start')))
     await c.message.edit_reply_markup(reply_markup=None)
     await c.message.answer('Запись %s.' % word)
     if status == 'canceled':
@@ -1082,6 +1097,7 @@ async def do_spend(chat, appt_id, spend):
     appt['price'] = price - spend
     try:
         await sb_upsert_one('appointments', appt)
+        await log_event('bot', 'bonus_spend', 'списано бонусов %s: %s %s' % (spend, appt.get('date'), appt.get('start')))
     except Exception as e:
         appt['bonusSpent'] = None
         appt['price'] = old_price
@@ -1210,6 +1226,7 @@ async def cb_rc2(c: CallbackQuery):
         return
     appt['status'] = 'canceled'
     await sb_upsert_one('appointments', appt)
+    await log_event('bot', 'appt_status', 'клиент отменил: %s %s' % (appt.get('date'), appt.get('start')))
     await c.message.answer('Запись отменена ✨ Когда будете готовы — обращайтесь.',
                            reply_markup=main_menu())
     await send_admin('Клиент отменил запись: %s, %s' % (appt.get('date'), appt.get('start')))
@@ -2093,6 +2110,7 @@ async def reminders_loop():
                                                % ((svc or {}).get('name') or 'запись', a['start']))
                         a['remind2h'] = True
                         await sb_upsert_one('appointments', a)
+                        await log_event('bot', 'reminder2h', 'напоминание 2ч: %s %s' % (a.get('date'), a.get('start')))
                     except Exception as e:
                         log.warning('напоминание не доставлено: %s', e)
             for a in remind1d_list(bc.shift_ds(today, 1)):
@@ -2105,6 +2123,7 @@ async def reminders_loop():
                                                              InlineKeyboardButton(text='🚫 Не смогу', callback_data='no:' + a['id'])]]))
                     a['remind1d'] = True
                     await sb_upsert_one('appointments', a)
+                    await log_event('bot', 'reminder1d', 'напоминание сутки: %s %s' % (a.get('date'), a.get('start')))
                 except Exception as e:
                     log.warning('напоминание-сутки не доставлено: %s', e)
         except Exception as e:
@@ -2357,6 +2376,7 @@ async def main():
     try:
         uname = (await bot.get_me()).username
         log.info('бот запущен: @%s', uname)
+        await log_event('bot', 'bot_start', 'бот запущен @' + uname)
         if SUPPORT_CHAT_ID and SUPPORT_CHAT_ID == ADMIN_CHAT_ID:
             sup_note = 'настроена, но совпадает с админом — проверь SUPPORT_CHAT_ID'
         elif SUPPORT_CHAT_ID:

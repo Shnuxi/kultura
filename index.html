@@ -136,6 +136,15 @@ main{max-width:1080px;margin:0 auto;padding:28px 20px 80px}
 #tab-records .rec-status{display:inline-block;font-size:12px;padding:3px 10px;border-radius:20px;white-space:nowrap}
 #tab-records .rec-src{font-size:11px;color:var(--muted);margin-top:3px;white-space:nowrap}
 #tab-records .rec-info{font-size:12px;color:var(--muted);margin:10px 2px 0}
+
+/* --- Support: логи --- */
+#modal-support .modal{max-width:560px}
+#modal-support .sup-chips{display:flex;gap:6px;margin:12px 0 8px;align-items:center}
+#modal-support .sup-row{display:flex;gap:8px;align-items:baseline;font-size:13px;padding:7px 2px;border-bottom:1px solid var(--border)}
+#modal-support .sup-t{color:var(--muted);font-size:12px;white-space:nowrap}
+#modal-support .sup-badge{font-size:11px;padding:2px 8px;border-radius:10px;white-space:nowrap}
+#modal-support .sup-msg{flex:1;line-height:1.45}
+#modal-support .hint{font-size:12px;color:var(--muted)}
 </style>
 </head>
 <body>
@@ -151,6 +160,7 @@ main{max-width:1080px;margin:0 auto;padding:28px 20px 80px}
     <button class="tab" data-tab="reports">Отчёты</button>
     <button class="tab" data-tab="settings">Настройки</button>
   </nav><span id="sync-badge" hidden style="margin-left:12px;font-size:12px;color:#8a6a4f;white-space:nowrap"></span>
+<button class="btn ghost small" id="btn-support" style="margin-left:10px">Support</button>
 </header>
 <div id="storage-warn" class="hidden" style="max-width:1080px;margin:12px auto -8px;padding:10px 14px;border:1px solid #e0c9a8;background:#f7efe3;color:#7a5c33;border-radius:10px;font-size:13px">Просмотр без сохранения: этот просмотрщик блокирует память браузера. Данные не сохранятся — откройте файл в Safari или Chrome.</div>
 <main>
@@ -504,10 +514,13 @@ function syncRun(reason){
   }
   p.then(function(){
     lss(SB_SNAP,JSON.stringify(snapOf()));
+    var _dc=0;SB_TABLES.forEach(function(t){var dd=(typeof delta==='object'&&delta)?delta[t]:null;if(dd)_dc+=(dd.up?dd.up.length:0)+(dd.del?dd.del.length:0);});
+    try{webLog('sync_ok','синхронизировано'+(_dc?' — изменений: '+_dc:''));}catch(_e){}
     syncBusy=false;syncBadge('синхронизировано');
     if(syncPending){syncPending=false;queueSync();}
   }).catch(function(e){
     syncBusy=false;if(String(e).indexOf('401')>=0){lss(SB_AKEY,'');syncBadge('код не подошёл');}else{syncBadge('офлайн');}
+    try{webLog('sync_fail','ошибка синхронизации: '+String(e).slice(0,150));}catch(_e){}
     if(syncPending){syncPending=false;queueSync();}
     setTimeout(function(){if(!syncBusy)syncRun('retry');},60000);
   });
@@ -1690,6 +1703,47 @@ document.querySelectorAll('#rec-status-chips .chip').forEach(function(b){b.addEv
 var recTabBtn=document.querySelector('button.tab[data-tab="records"]');
 if(recTabBtn)recTabBtn.addEventListener('click',function(){recRender();});
 
+
+// ---------- Support: логи ----------
+var supSrcF='all', supData=null;
+function supFmtTs(ts){var d=new Date(ts);if(isNaN(d.getTime()))return String(ts||'');var p=function(n){return (n<10?'0':'')+n;};return p(d.getDate())+'.'+p(d.getMonth()+1)+' '+p(d.getHours())+':'+p(d.getMinutes());}
+function supBadge(src){return src==='bot'?'<span class="sup-badge" style="background:#e5f2e6;color:#385c43">бот</span>':'<span class="sup-badge" style="background:#efe9e2;color:#8a6a4f">сайт</span>';}
+function supLog(type,msg){
+  if(!appKey())return;
+  var rec={id:'w'+Date.now().toString(36)+Math.random().toString(36).slice(2,7),data:{ts:new Date().toISOString(),src:'web',type:type,msg:String(msg).slice(0,200)}};
+  try{sbReq('POST','logs','',[rec]).catch(function(){});}catch(e){}
+}
+function supLoad(){
+  if(!appKey()){if(!askAppKey())return;}
+  syncBadge('логи…');
+  sbReq('GET','logs','?select=id,data').then(function(r){
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    return r.json();
+  }).then(function(rows){
+    syncBadge('');
+    supData=(rows||[]).map(function(x){return x.data||{};}).filter(function(d){return d&&d.ts;});
+    supData.sort(function(a,b){return String(b.ts).localeCompare(String(a.ts));});
+    supRender();
+  }).catch(function(e){
+    syncBadge('');
+    var el=document.getElementById('sup-body');
+    if(el)el.innerHTML='<p class="hint">Логи пока недоступны: '+esc(String(e).slice(0,120))+'</p>';
+  });
+}
+function supRender(){
+  var el=document.getElementById('sup-body');if(!el)return;
+  var list=(supData||[]).filter(function(d){return supSrcF==='all'||d.src===supSrcF;}).slice(0,300);
+  var info=document.getElementById('sup-info');
+  if(info)info.textContent=list.length?('показаны последние '+list.length+' событий'):'';
+  if(!list.length){el.innerHTML='<p class="hint">Событий пока нет — нажми «Обновить».</p>';return;}
+  var h='';list.forEach(function(d){h+='<div class="sup-row"><span class="sup-t">'+esc(supFmtTs(d.ts))+'</span>'+supBadge(d.src)+'<span class="sup-msg"><b>'+esc(d.type||'')+'</b>'+(d.msg?' — '+esc(d.msg):'')+'</span></div>';});
+  el.innerHTML=h;
+}
+document.getElementById('btn-support').addEventListener('click',function(){show('modal-support');supLoad();});
+document.getElementById('sup-refresh').addEventListener('click',supLoad);
+document.getElementById('sup-close').addEventListener('click',function(){hide('modal-support');});
+document.querySelectorAll('#modal-support .chip').forEach(function(b){b.addEventListener('click',function(){document.querySelectorAll('#modal-support .chip').forEach(function(x){x.classList.remove('active');});b.classList.add('active');supSrcF=b.getAttribute('data-sf')||'all';supRender();});});
+
 // ---------- modal helpers ----------
 function show(id){document.getElementById(id).classList.remove('hidden');}
 function hide(id){document.getElementById(id).classList.add('hidden');}
@@ -1706,5 +1760,21 @@ document.addEventListener('keydown',function(e){
 function renderAll(){renderCalendar();renderClients();renderServices();renderReports();renderSettings();}
 load();renderAll();try{if(typeof syncRun==='function')syncRun('start');}catch(e){}
 </script>
+<div class="overlay hidden" id="modal-support">
+  <div class="modal" style="max-width:560px">
+    <h2>Support</h2>
+    <p class="hint" style="margin-top:2px">Журнал событий: записи, статусы, напоминания, сбои — из бота и с сайта.</p>
+    <div class="sup-chips">
+      <button class="chip active" data-sf="all">Все</button>
+      <button class="chip" data-sf="bot">Бот</button>
+      <button class="chip" data-sf="web">Сайт</button>
+      <button class="btn ghost small" id="sup-refresh" style="margin-left:auto">Обновить</button>
+    </div>
+    <div id="sup-info" class="hint" style="margin:0 0 6px"></div>
+    <div id="sup-body"></div>
+    <div style="margin-top:14px;text-align:right"><button class="btn ghost" id="sup-close">Закрыть</button></div>
+  </div>
+</div>
 </body>
+</html>
 </html>
