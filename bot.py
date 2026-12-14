@@ -30,9 +30,9 @@ from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton,
-                           InlineKeyboardMarkup, KeyboardButton, Message,
-                           ReplyKeyboardMarkup, ReplyKeyboardRemove)
+from aiogram.types import (BotCommand, BotCommandScopeChat, BufferedInputFile,
+                           CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
+                           KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove)
 
 import booking_core as bc
 
@@ -339,12 +339,13 @@ def kb(rows):
 
 
 def main_menu():
-    return kb([
-        [InlineKeyboardButton(text='✨ Записаться', callback_data='book')],
-        [InlineKeyboardButton(text='🗓 Мои записи', callback_data='mine')],
-        [InlineKeyboardButton(text='👤 Мой профиль', callback_data='me'),
-         InlineKeyboardButton(text='🛟 Техподдержка', callback_data='tech')],
-    ])
+    # П.6: постоянное меню — кнопки всегда видны внизу чата и не сворачиваются.
+    return ReplyKeyboardMarkup(keyboard=[
+        [KeyboardButton(text='✨ Записаться')],
+        [KeyboardButton(text='🗓 Мои записи')],
+        [KeyboardButton(text='👤 Мой профиль'), KeyboardButton(text='🛟 Техподдержка')],
+    ], resize_keyboard=True, is_persistent=True,
+       input_field_placeholder='Выберите действие 👇')
 
 
 def contact_kb():
@@ -702,11 +703,16 @@ async def show_profile(chat):
     await bot.send_message(chat, text, reply_markup=kb(rows))
 
 
+async def act_me(chat_id):
+    """П.6: общий «Мой профиль» — для inline-кнопки и для постоянного меню."""
+    await refresh()
+    await show_profile(chat_id)
+
+
 @dp.callback_query(F.data == 'me')
 async def cb_me(c: CallbackQuery, state: FSMContext):
     await c.answer()
-    await refresh()
-    await show_profile(c.from_user.id)
+    await act_me(c.from_user.id)
 
 
 @dp.callback_query(F.data == 'uph')
@@ -727,6 +733,8 @@ async def cb_bday(c: CallbackQuery, state: FSMContext):
 
 @dp.message(Book.bday)
 async def h_bday(m: Message, state: FSMContext):
+    if await menu_action(m, state):
+        return
     s = (m.text or '').strip()
     mt = re.match(r'^(\d{1,2})[.\-/ ](\d{1,2})[.\-/ ](\d{4})$', s)
     iso = ''
@@ -752,25 +760,32 @@ async def h_bday(m: Message, state: FSMContext):
     await show_profile(m.chat.id)
 
 
-@dp.callback_query(F.data == 'book')
-async def cb_book(c: CallbackQuery, state: FSMContext):
-    await c.answer()
+async def act_book(chat_id, state: FSMContext):
+    """П.6: общая логика «Записаться» — для inline-кнопки и для постоянного меню."""
     await state.clear()
-    PENDING.pop(c.from_user.id, None)
-    cl = find_client_by_tg(c.from_user.id)
+    PENDING.pop(chat_id, None)
+    cl = find_client_by_tg(chat_id)
     if cl is not None and cl.get('bl'):
-        await c.message.answer('Онлайн-запись для Вас закрыта. Напишите администратору — всё решим.')
+        await bot.send_message(chat_id, 'Онлайн-запись для Вас закрыта. Напишите администратору — всё решим.')
         return
     if cl is None:
         await state.set_state(Book.contact)
-        await c.message.answer('Для записи нужны имя и телефон — поделитесь контактом одним тапом 👇',
+        await bot.send_message(chat_id, 'Для записи нужны имя и телефон — поделитесь контактом одним тапом 👇',
                                reply_markup=contact_kb())
         return
-    await show_cats(c.message.chat.id)
+    await show_cats(chat_id)
+
+
+@dp.callback_query(F.data == 'book')
+async def cb_book(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await act_book(c.from_user.id, state)
 
 
 @dp.message(Book.contact)
 async def h_contact(m: Message, state: FSMContext):
+    if m.text and await menu_action(m, state):
+        return
     if m.contact and m.contact.phone_number:
         ph = bc.norm_phone(m.contact.phone_number)
         if not ph:
@@ -784,13 +799,13 @@ async def h_contact(m: Message, state: FSMContext):
             await sb_upsert_one('clients', cl2)
             await state.clear()
             await m.answer('Рады видеть Вас снова, %s! Выберите услугу.' % (cl2.get('name') or ''),
-                           reply_markup=ReplyKeyboardRemove())
+                       reply_markup=main_menu())
             await show_cats(m.chat.id)
             return
         PENDING[m.chat.id] = {'name': name, 'phone': ph}
         await state.clear()
         await m.answer('Спасибо, %s! Теперь выберите услугу.' % (name or 'гость'),
-                       reply_markup=ReplyKeyboardRemove())
+                       reply_markup=main_menu())
         await show_cats(m.chat.id)
         return
     text = (m.text or '').strip()
@@ -828,7 +843,7 @@ async def h_any_contact(m: Message, state: FSMContext):
                 await sb_upsert_one('clients', cl)
             except Exception as e:
                 await notify_fail('contact', e)
-        await m.answer('📱 Телефон сохранён: %s' % ph, reply_markup=ReplyKeyboardRemove())
+        await m.answer('📱 Телефон сохранён: %s' % ph, reply_markup=main_menu())
         await show_profile(m.chat.id)
         return
     cl2 = find_client_by_phone(ph)
@@ -843,7 +858,7 @@ async def h_any_contact(m: Message, state: FSMContext):
             await sb_upsert_one('clients', cl2)
         except Exception as e:
             await notify_fail('contact', e)
-        await m.answer('📱 Нашёл Ваш профиль по телефону и привязал к Telegram ✨', reply_markup=ReplyKeyboardRemove())
+        await m.answer('📱 Нашёл Ваш профиль по телефону и привязал к Telegram ✨', reply_markup=main_menu())
     else:
         cl = {'id': uid(), 'name': name, 'phone': ph, 'note': '', 'tg': m.chat.id}
         STATE['clients'].append(cl)
@@ -851,12 +866,14 @@ async def h_any_contact(m: Message, state: FSMContext):
             await sb_upsert_one('clients', cl)
         except Exception as e:
             await notify_fail('contact', e)
-        await m.answer('📱 Сохранил Ваш контакт ✨ Теперь Вы всегда на связи.', reply_markup=ReplyKeyboardRemove())
+        await m.answer('📱 Сохранил Ваш контакт ✨ Теперь Вы всегда на связи.', reply_markup=main_menu())
     await show_profile(m.chat.id)
 
 
 @dp.message(Book.name)
 async def h_name(m: Message, state: FSMContext):
+    if await menu_action(m, state):
+        return
     name = (m.text or '').strip()[:60]
     if not name:
         await m.answer('Напишите имя текстом 🙂')
@@ -869,33 +886,37 @@ async def h_name(m: Message, state: FSMContext):
 
 @dp.message(Book.phone)
 async def h_phone(m: Message, state: FSMContext):
+    if await menu_action(m, state):
+        return
     ph = bc.norm_phone(m.text or '')
     if not ph:
         await m.answer('Не похоже на телефон. Попробуйте ещё раз, например: 8 985 011-93-96')
         return
     PENDING.setdefault(m.chat.id, {})['phone'] = ph
     await state.clear()
-    await m.answer('Спасибо! Теперь выберите услугу.', reply_markup=ReplyKeyboardRemove())
+    await m.answer('Спасибо! Теперь выберите услугу.', reply_markup=main_menu())
     await show_cats(m.chat.id)
 
 
 @dp.message(Book.promo)
 async def h_promo(m: Message, state: FSMContext):
+    if await menu_action(m, state):
+        return
     code = (m.text or '').strip().upper()
     await state.clear()
     p = PENDING.get(m.chat.id) or {}
     if not p.get('serviceId'):
         await m.answer('Промокод вводится при записи: выберите услугу и до «Записаться» нажмите «🎟 Промокод».',
-                       reply_markup=ReplyKeyboardRemove())
+                       reply_markup=main_menu())
         return
     ok, pct = bc.check_promo(code, STATE['settings'])
     if ok:
         p['promo'] = code
         p['promo_pct'] = pct
-        await m.answer('🎟 Промокод применён: −%d%%' % pct, reply_markup=ReplyKeyboardRemove())
+        await m.answer('🎟 Промокод применён: −%d%%' % pct, reply_markup=main_menu())
     else:
         await m.answer('Такого промокода нет ✨ Проверьте написание — возможно, акция ещё не началась.',
-                       reply_markup=ReplyKeyboardRemove())
+                       reply_markup=main_menu())
     await show_summary(m.chat.id)
 
 
@@ -907,8 +928,44 @@ async def cb_tech(c: CallbackQuery, state: FSMContext):
                            reply_markup=ReplyKeyboardRemove())
 
 
+# --- П.6: постоянное меню — кнопки всегда внизу чата, работают в любой момент ---
+
+MENU_BTNS = ('✨ Записаться', '🗓 Мои записи', '👤 Мой профиль', '🛟 Техподдержка')
+
+
+async def menu_action(m: Message, state: FSMContext) -> bool:
+    """Обработка нажатия постоянного меню. True — текст совпал с кнопкой меню.
+    Вызывается и из обычных хендлеров, и из FSM-вводов, чтобы кнопка меню
+    никогда не попадала в поле ввода (имя, телефон и т.д.)."""
+    t = (m.text or '').strip()
+    if t == '✨ Записаться':
+        await act_book(m.chat.id, state)
+        return True
+    if t == '🗓 Мои записи':
+        await state.clear()
+        await act_mine(m.chat.id)
+        return True
+    if t == '👤 Мой профиль':
+        await state.clear()
+        await act_me(m.chat.id)
+        return True
+    if t == '🛟 Техподдержка':
+        await state.set_state(Book.tech)
+        await m.answer('🛟 Опишите, что случилось — одним сообщением.\nПоддержка ответит вам здесь.',
+                       reply_markup=ReplyKeyboardRemove())
+        return True
+    return False
+
+
+@dp.message(F.text.in_(MENU_BTNS))
+async def h_menu(m: Message, state: FSMContext):
+    await menu_action(m, state)
+
+
 @dp.message(Book.tech)
 async def h_tech(m: Message, state: FSMContext):
+    if await menu_action(m, state):
+        return
     await state.clear()
     text = (m.text or '').strip()
     if not text:
@@ -1153,6 +1210,8 @@ async def cb_spn(c: CallbackQuery):
 
 @dp.message(Book.spend)
 async def h_spend(m: Message, state: FSMContext):
+    if await menu_action(m, state):
+        return
     data = await state.get_data()
     appt_id = data.get('spend_id')
     appt = next((a for a in STATE['appointments'] if a.get('id') == appt_id), None)
@@ -1185,17 +1244,15 @@ async def h_spend(m: Message, state: FSMContext):
     await do_spend(m.chat.id, appt_id, s)
 
 
-@dp.callback_query(F.data == 'mine')
-async def cb_mine(c: CallbackQuery):
-    await c.answer()
-    chat = c.from_user.id
+async def act_mine(chat):
+    """П.6: общие «Мои записи» — для inline-кнопки и для постоянного меню."""
     await refresh()
     cl = find_client_by_tg(chat)
     rows_appts = [] if not cl else [a for a in STATE['appointments']
                                     if a.get('clientId') == cl['id'] and a.get('date') >= bc.now_ds()
                                     and a.get('status') in ('new', 'confirmed')]
     if not rows_appts:
-        await c.message.answer('Записей пока нет ✨ Запишитесь, когда будет удобно.',
+        await bot.send_message(chat, 'Записей пока нет ✨ Запишитесь, когда будет удобно.',
                                reply_markup=main_menu())
         return
     rows_appts.sort(key=lambda a: (a['date'], a['start']))
@@ -1207,7 +1264,13 @@ async def cb_mine(c: CallbackQuery):
                                             (svc or {}).get('name') or '?', bc.STATUS_LABELS.get(a.get('status'), '')))
         kbrows.append([InlineKeyboardButton(text='✕ Отменить: %s, %s' % (bc.fmt_day(a['date']), a['start']),
                                             callback_data='rc:' + a['id'])])
-    await c.message.answer('🗓 Ваши записи:\n\n' + '\n'.join(lines), reply_markup=kb(kbrows))
+    await bot.send_message(chat, '🗓 Ваши записи:\n\n' + '\n'.join(lines), reply_markup=kb(kbrows))
+
+
+@dp.callback_query(F.data == 'mine')
+async def cb_mine(c: CallbackQuery):
+    await c.answer()
+    await act_mine(c.from_user.id)
 
 
 @dp.callback_query(F.data.startswith('rc:'))
@@ -2600,6 +2663,30 @@ async def keep_alive_loop(interval: float = KEEPALIVE_INTERVAL):
 # ---------------- запуск ----------------
 
 
+async def setup_commands():
+    """П.10: меню команд Telegram (подсказки при вводе «/»)."""
+    common = [BotCommand(command='start', description='Открыть меню'),
+              BotCommand(command='id', description='Показать ID чата')]
+    admin = common + [
+        BotCommand(command='diag', description='Диагностика бота и базы'),
+        BotCommand(command='selftest', description='Самопроверка всех цепочек'),
+        BotCommand(command='backup', description='Бэкап в чат и на Диск'),
+        BotCommand(command='check', description='Проверка записей на сегодня'),
+        BotCommand(command='done', description='Закрыть чат поддержки №N'),
+        BotCommand(command='close', description='Закрыть чат поддержки №N'),
+        BotCommand(command='tickets', description='Открытые чаты поддержки'),
+        BotCommand(command='helpsup', description='Справка команд поддержки'),
+    ]
+    try:
+        await bot.set_my_commands(common)
+        if ADMIN_CHAT_ID:
+            await bot.set_my_commands(admin, scope=BotCommandScopeChat(chat_id=ADMIN_CHAT_ID))
+        if SUPPORT_CHAT_ID and SUPPORT_CHAT_ID != ADMIN_CHAT_ID:
+            await bot.set_my_commands(admin, scope=BotCommandScopeChat(chat_id=SUPPORT_CHAT_ID))
+    except Exception as e:
+        log.warning('не удалось установить меню команд: %s', e)
+
+
 async def main():
     global HTTP, bot, TASKS
     if not BOT_TOKEN or not KULTURA_KEY:
@@ -2607,6 +2694,7 @@ async def main():
         return
     HTTP = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60))
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode='HTML'))
+    await setup_commands()
     try:
         await refresh()
     except Exception as e:
