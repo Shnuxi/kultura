@@ -1094,9 +1094,9 @@ async def cb_go(c: CallbackQuery):
 
 def bonus_max_pct():
     """Доля цены, которую можно закрыть бонусами за визит, % — из настройки
-    «максимум списания» (bonusMaxPct); нет настройки — 15%."""
+    «максимум списания» (bonusMaxPct); нет настройки — 15%. Настройка не может поднять лимит выше 15%."""
     raw = (STATE.get('settings') or {}).get('bonusMaxPct')
-    return 15 if raw is None else max(0, int(raw))
+    return 15 if raw is None else min(15, max(0, int(raw)))
 
 
 def bonus_max_spend(price, bal):
@@ -1980,7 +1980,7 @@ async def _chain_cancel_via_mine(st, ctx):
 
 
 async def _chain_bonus_spend(st, ctx):
-    """Списание бонусов: начисление -> лимит 15% -> списание точно по лимиту."""
+    """Списание бонусов: начисление -> лимит 15% (не поднимается настройкой) -> списание точно по лимиту."""
     cl = _st_client(st, ST_CHAT_B, 'Пётр Тестовый')
     _, svc = _st_first_service(st)
     inbox = ctx['inbox']
@@ -1992,6 +1992,7 @@ async def _chain_bonus_spend(st, ctx):
     bal = bc.bonus_state(st['appointments'], st['settings'], cl)['bal']
     if bal <= 0:
         return False, 'начисление бонусов не видно (баланс %s)' % bc.fmt_money(bal)
+    st['settings']['bonusMaxPct'] = 30  # проверка: настройка не поднимает лимит выше 15%
     a2 = {'id': 'st-b2', 'date': bc.shift_ds(bc.now_ds(), 5), 'start': '15:00', 'dur': 30,
           'serviceId': svc['id'] if svc else 'x', 'price': 1000, 'status': 'confirmed', 'note': '',
           'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0, 'source': 'bot',
@@ -2154,12 +2155,11 @@ async def _chain_manual(st, ctx):
             return False, 'предпросмотр напоминаний не показал запись'
         before_f = len(ctx['fails'])
         await cmd_testfail(_STMessage(ST_CHAT_B, '/testfail', ctx['inbox']))
-        # один проход дозора: контрольная часть ловит ошибку как настоящую (как в appts_watch_loop)
+        # один проход дозора: контрольная часть ловит ошибку как настоящую
         try:
             await watch_pass()
         except Exception as e:
-            if alert_due('watch:%s' % type(e).__name__):
-                await notify_fail('watch', e)
+            await notify_fail('watch', e)
         if not any(k == 'watch' and isinstance(e, RuntimeError) for k, e in ctx['fails'][before_f:]):
             return False, 'контроль не поймал тестовый сбой'
         return True, 'справочник, напоминания и тест сбоя работают вручную'
@@ -2550,8 +2550,7 @@ async def appts_watch_loop():
         try:
             await watch_pass()
         except Exception as e:
-            if alert_due('watch:%s' % type(e).__name__):
-                await notify_fail('watch', e)
+            await notify_fail('watch', e)
 
 
 async def reminders_loop():
