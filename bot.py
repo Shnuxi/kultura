@@ -1007,6 +1007,20 @@ async def cb_go(c: CallbackQuery):
 
 
 @dp.callback_query(F.data.startswith('ok:'))
+def bonus_max_pct():
+    """Доля цены, которую можно закрыть бонусами за визит, % — из настройки
+    «максимум списания» (bonusMaxPct); нет настройки — 15%."""
+    raw = (STATE.get('settings') or {}).get('bonusMaxPct')
+    return 15 if raw is None else max(0, int(raw))
+
+
+def bonus_max_spend(price, bal):
+    """Максимум списания бонусов за визит: не больше баланса,
+    не больше цены и не больше лимита из настройки (дефолт 15%)."""
+    price = int(price or 0)
+    return max(0, min(int(bal or 0), price, price * bonus_max_pct() // 100))
+
+
 async def cb_ok(c: CallbackQuery):
     await c.answer()
     appt_id = c.data.split(':', 1)[1]
@@ -1025,9 +1039,11 @@ async def cb_ok(c: CallbackQuery):
     bal = bc.bonus_state(STATE['appointments'], STATE['settings'], cl)['bal']
     if bal <= 0:
         return
-    ms = min(bal, price)
-    await c.message.answer('💸 У Вас бонусы: %s. Запись стоит %s.\nСписать бонусы с этой записи?'
-                           % (bc.fmt_money(bal), bc.fmt_money(price)),
+    ms = bonus_max_spend(price, bal)
+    if ms <= 0:
+        return
+    await c.message.answer('💸 У Вас бонусы: %s. Запись стоит %s.\nБонусами можно закрыть до %d%% стоимости — не больше %s.\nСписать бонусы с этой записи?'
+                           % (bc.fmt_money(bal), bc.fmt_money(price), bonus_max_pct(), bc.fmt_money(ms)),
                            reply_markup=kb([
                                [InlineKeyboardButton(text='💸 Списать %s' % bc.fmt_money(ms), callback_data='sp:' + appt_id)],
                                [InlineKeyboardButton(text='✍️ Указать сумму', callback_data='spq:' + appt_id)],
@@ -1053,7 +1069,7 @@ async def do_spend(chat, appt_id, spend):
     price = int(appt.get('price') or 0)
     cl = next((x for x in STATE['clients'] if x.get('id') == appt.get('clientId')), None)
     bal = bc.bonus_state(STATE['appointments'], STATE['settings'], cl or {})['bal'] if cl else 0
-    max_spend = min(bal, price)
+    max_spend = bonus_max_spend(price, bal)
     if max_spend <= 0:
         await bot.send_message(chat, 'Бонусы уже списаны или закончились.')
         return
@@ -1090,7 +1106,7 @@ async def cb_spend(c: CallbackQuery):
         return
     cl = next((x for x in STATE['clients'] if x.get('id') == appt.get('clientId')), None)
     bal = bc.bonus_state(STATE['appointments'], STATE['settings'], cl or {})['bal'] if cl else 0
-    await do_spend(c.from_user.id, appt_id, min(bal, int(appt.get('price') or 0)))
+    await do_spend(c.from_user.id, appt_id, bonus_max_spend(int(appt.get('price') or 0), bal))
 
 
 @dp.callback_query(F.data.startswith('spq:'))
@@ -1134,9 +1150,10 @@ async def h_spend(m: Message, state: FSMContext):
         return
     cl = next((x for x in STATE['clients'] if x.get('id') == appt.get('clientId')), None)
     bal = bc.bonus_state(STATE['appointments'], STATE['settings'], cl or {})['bal'] if cl else 0
-    ms = min(bal, int(appt.get('price') or 0))
+    ms = bonus_max_spend(int(appt.get('price') or 0), bal)
     if s > ms:
-        await m.answer('Можно списать не больше %s (ваш баланс и стоимость записи).' % bc.fmt_money(ms))
+        await m.answer('Можно списать не больше %s — лимит %d%% стоимости записи.'
+                       % (bc.fmt_money(ms), bonus_max_pct()))
         return
     await state.clear()
     await do_spend(m.chat.id, appt_id, s)
