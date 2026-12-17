@@ -1292,6 +1292,27 @@ async def _cb_tbr_fb(c: CallbackQuery, val: str):
                            + '\n(тест завершён — настоящая отправка работает)')
 
 
+@dp.message(Command('paytest', ignore_case=True))
+async def cmd_paytest(m: Message):
+    """П.7-докрутка: настоящая отправка уведомления об оплате, но весь поток — в чат поддержки.
+    Данные тестовые, базу не трогаем; формат — как в настоящем уведомлении."""
+    if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
+        return
+    to = SUPPORT_CHAT_ID or m.chat.id
+    a = {'id': 'TESTPAY', 'date': bc.now_ds(), 'start': '17:00',
+         'payName': 'Тест-клиент', 'payService': 'Оформление бровей'}
+    try:
+        await payment_announce(a, ('paid', 'cash', 0, ''), ('paid', 'cash', 1000, ''), to)
+        await payment_announce(a, ('paid', 'cash', 1000, ''), ('paid', 'cert', 0, 'частично сертификатом'), to)
+        await payment_announce(a, ('paid', 'cash', 1000, ''), ('', '', 0, ''), to)
+        await bot.send_message(to, '(тест) В настоящем режиме уведомления приходят, когда ты отмечаешь оплату у записи в панели — в течение минуты.')
+        await log_event('bot', 'paytest', 'запущен тест цепочки оплаты')
+        if m.chat.id != to:
+            await m.answer('🧪 Тест запущен — весь поток пришёл в чат поддержки.')
+    except Exception as e:
+        await m.answer('(тест) Не получилось отправить: %s' % e)
+
+
 async def do_spend(chat, appt_id, spend):
     """Списать бонусы с записи: уменьшает цену записи и пишет appt.bonusSpent."""
     appt = next((a for a in STATE['appointments'] if a.get('id') == appt_id), None)
@@ -2239,7 +2260,11 @@ async def _chain_payment(st, ctx):
     await payment_announce(a, ('paid', 'cash', 1000, ''), ('paid', 'cert', 0, 'частично сертификатом'))
     if not any('сертификат' in x for x in ctx['admins']):
         return False, 'уведомление о сертификате не дошло'
-    return True, 'админ получил: «наличные, 1 000 ₽» и «сертификат + примечание»'
+    await cmd_paytest(_STMessage(SUPPORT_CHAT_ID, '/paytest', ctx['inbox']))
+    hit3 = [x for _, x in ctx['inbox'] if '💰 Оплата' in x]
+    if len(hit3) < 3:
+        return False, 'команда /paytest не показала полный поток (показано: %d)' % len(hit3)
+    return True, 'админ получил: «наличные, 1 000 ₽», «сертификат + примечание» и «оплату убрали»; /paytest показывает весь поток'
 
 
 async def _chain_invite(st, ctx):
@@ -2791,16 +2816,22 @@ async def fb_decline_reason(a, text):
 KNOWN_PAY = {}  # id записи -> (payment_status, method, amount, note): изменение оплаты шлём админу
 
 
-async def payment_announce(a, prev, now):
+async def payment_announce(a, prev, now, target=None):
     """П.7: оплата отмечена в панели — уведомить админа о способе и сумме.
     Поля записи: payment_status ('paid'/'deposit'/'unpaid'/''), payment_method
     ('cash'/'transfer'/'promo'/'cert'/'mixed'/''), payment_amount (int, деньги), payment_note."""
     cl = find_client(a.get('clientId'))
     svc = find_service(a.get('serviceId'))
-    who = '%s, %s — %s, %s' % ((cl or {}).get('name') or '?', (svc or {}).get('name') or '?',
+    who = '%s, %s — %s, %s' % (a.get('payName') or (cl or {}).get('name') or '?',
+                               a.get('payService') or (svc or {}).get('name') or '?',
                                bc.fmt_day(a.get('date') or ''), a.get('start') or '')
+    async def out(txt):
+        if target is None:
+            await send_admin(txt)
+        else:
+            await bot.send_message(target, txt)
     if not now[0] and prev[0]:
-        await send_admin('💰 Оплата убрана: %s' % who)
+        await out('💰 Оплата убрана: %s' % who)
         await log_event('bot', 'payment', 'оплату сняли: %s %s' % (a.get('date'), a.get('start')))
         return
     st_map = {'paid': 'оплачено', 'deposit': 'предоплата', 'unpaid': 'не оплачено'}
@@ -2815,7 +2846,7 @@ async def payment_announce(a, prev, now):
         line += ', %s' % bc.fmt_money(int(now[2]))
     if now[3]:
         line += '\n📝 %s' % now[3]
-    await send_admin(line)
+    await out(line)
     await log_event('bot', 'payment', 'оплата отмечена: %s %s: %s %s'
                     % (a.get('date'), a.get('start'), st_txt, method))
 
@@ -3057,6 +3088,7 @@ MANUAL_TXT = (
     '• /selftest — самопроверка всех цепочек бота. Ожидание: ✅ у всех\n'
     '• /testfail — живая проверка «🚨 Сбой бота»: обход записей уронится настоящей ошибкой, уведомление придёт в течение минуты\n\n'
     '• /fbtest — тест цепочки отзыва: настоящая отправка, но в чат поддержки\n\n'
+    '• /paytest — тест уведомления об оплате: настоящий формат, но в чат поддержки\n\n'
     '2️⃣ Записи\n'
     '• /check — записи на сегодня и завтра + кандидаты на приглашение\n'
     '• Панель → «Все записи»: фильтры, сортировка, группировка по дням, клик → карточка записи и клиента\n\n'
@@ -3139,6 +3171,7 @@ async def cmd_helpsup(m: Message):
                    '/remindnow — кому уйдут напоминания прямо сейчас\n'
                    '/testfail — живая проверка «🚨 Сбой бота»: настоящая ошибка в обходе записей, уведомление в течение минуты\n\n'
                    '/fbtest — тест цепочки отзыва: настоящая отправка, но в чат поддержки\n\n'
+                   '/paytest — тест уведомления об оплате: настоящий формат, но в чат поддержки\n\n'
                    'Ответ клиенту: напиши обычным текстом в этом чате — уйдёт в его открытый чат поддержки.\n\n'
                    'Если бот сломается — здесь появится «🚨 Сбой бота» с деталями.')
 
@@ -3255,6 +3288,7 @@ async def setup_commands():
         BotCommand(command='remindnow', description='Напоминания: предпросмотр'),
         BotCommand(command='testfail', description='Тест «Сбой бота»'),
         BotCommand(command='fbtest', description='Тест отзыва (в поддержку)'),
+        BotCommand(command='paytest', description='Тест оплаты (в поддержку)'),
     ]
     try:
         await bot.set_my_commands(common)
