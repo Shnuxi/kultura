@@ -2224,6 +2224,24 @@ async def _chain_feedback(st, ctx):
     return True, 'конец сеанса → вопрос мастеру; отказ — «посетил»+пометка; отправка — опрос на «Вы»'
 
 
+async def _chain_payment(st, ctx):
+    """П.7: оплата, отмеченная в панели, доходит до админа (способ + сумма)."""
+    cl = _st_client(st, ST_CHAT_B, 'Ольга Тестовая')
+    _, svc = _st_first_service(st)
+    a = {'id': 'st-pay1', 'date': bc.now_ds(), 'start': '17:00', 'dur': 30,
+         'serviceId': svc['id'] if svc else 'x', 'price': 1000, 'status': 'done', 'note': '',
+         'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0, 'source': 'panel',
+         'tg': ST_CHAT_B, 'remind2h': False, 'notified': True, 'feedback': ''}
+    st['appointments'].append(a)
+    await payment_announce(a, ('paid', 'cash', 0, ''), ('paid', 'cash', 1000, ''))
+    if not any('Оплата' in x for x in ctx['admins']):
+        return False, 'уведомление об оплате не дошло админу'
+    await payment_announce(a, ('paid', 'cash', 1000, ''), ('paid', 'cert', 0, 'частично сертификатом'))
+    if not any('сертификат' in x for x in ctx['admins']):
+        return False, 'уведомление о сертификате не дошло'
+    return True, 'админ получил: «наличные, 1 000 ₽» и «сертификат + примечание»'
+
+
 async def _chain_invite(st, ctx):
     """Возвращение клиентов: давний визит попадает в кандидатов на приглашение."""
     cl = _st_client(st, ST_CHAT_C, 'Анна Тестовая')
@@ -2337,6 +2355,7 @@ SELFTEST_CHAINS = [
     ('Защита от поломок', _chain_bad_input),
     ('Живая база', _chain_live_data),
     ('Отзыв после визита', _chain_feedback),
+    ('Оплата из панели', _chain_payment),
     ('Ручные команды', _chain_manual),
 ]
 
@@ -2769,6 +2788,38 @@ async def fb_decline_reason(a, text):
     return True
 
 
+KNOWN_PAY = {}  # id записи -> (payment_status, method, amount, note): изменение оплаты шлём админу
+
+
+async def payment_announce(a, prev, now):
+    """П.7: оплата отмечена в панели — уведомить админа о способе и сумме.
+    Поля записи: payment_status ('paid'/'deposit'/'unpaid'/''), payment_method
+    ('cash'/'transfer'/'promo'/'cert'/'mixed'/''), payment_amount (int, деньги), payment_note."""
+    cl = find_client(a.get('clientId'))
+    svc = find_service(a.get('serviceId'))
+    who = '%s, %s — %s, %s' % ((cl or {}).get('name') or '?', (svc or {}).get('name') or '?',
+                               bc.fmt_day(a.get('date') or ''), a.get('start') or '')
+    if not now[0] and prev[0]:
+        await send_admin('💰 Оплата убрана: %s' % who)
+        await log_event('bot', 'payment', 'оплату сняли: %s %s' % (a.get('date'), a.get('start')))
+        return
+    st_map = {'paid': 'оплачено', 'deposit': 'предоплата', 'unpaid': 'не оплачено'}
+    method_map = {'cash': 'наличные', 'transfer': 'перевод', 'promo': 'промокод',
+                  'cert': 'сертификат', 'mixed': 'совмещённый'}
+    st_txt = st_map.get(now[0], now[0] or 'статус не указан')
+    method = method_map.get(now[1], now[1] or '')
+    line = '💰 Оплата: %s — %s' % (who, st_txt)
+    if method:
+        line += ', %s' % method
+    if now[2]:
+        line += ', %s' % bc.fmt_money(int(now[2]))
+    if now[3]:
+        line += '\n📝 %s' % now[3]
+    await send_admin(line)
+    await log_event('bot', 'payment', 'оплата отмечена: %s %s: %s %s'
+                    % (a.get('date'), a.get('start'), st_txt, method))
+
+
 async def watch_pass(first=False):
     global TESTFAIL_ARMED
     if TESTFAIL_ARMED and not first:
@@ -2798,6 +2849,12 @@ async def watch_pass(first=False):
             await send_admin('❌ Запись отменена (панель): %s, %s — %s'
                              % (bc.fmt_day(a.get('date') or ''), a.get('start') or '',
                                 (svc or {}).get('name') or '?'))
+        pay_now = (a.get('payment_status') or '', a.get('payment_method') or '',
+                   int(a.get('payment_amount') or 0), a.get('payment_note') or '')
+        prev_pay = KNOWN_PAY.get(aid)
+        KNOWN_PAY[aid] = pay_now
+        if prev_pay and prev_pay != pay_now:
+            await payment_announce(a, prev_pay, pay_now)
         if st in ('new', 'confirmed', 'done'):
             try:
                 end_dt = datetime.strptime('%s %s' % (a.get('date'), a.get('start') or ''),
