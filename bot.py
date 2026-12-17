@@ -229,10 +229,10 @@ def svc_price_of(s):
     return s.get('dur') or 30
 
 
-async def send_admin(text):
+async def send_admin(text, reply_markup=None):
     if ADMIN_CHAT_ID:
         try:
-            await bot.send_message(ADMIN_CHAT_ID, text)
+            await bot.send_message(ADMIN_CHAT_ID, text, reply_markup=reply_markup)
         except Exception as e:
             log.warning('НЕ доставлено админу (%s): %s', e, text[:200])
 
@@ -629,6 +629,7 @@ class Book(StatesGroup):
     promo = State()
     tech = State()
     spend = State()
+    fbreason = State()
 
 
 def header_photo_bytes():
@@ -1159,8 +1160,136 @@ async def cb_feedback(c: CallbackQuery):
         pass
     await fb_apply(a, val)
     await bot.send_message(c.from_user.id,
-                           'Рады слышать! Спасибо, что были 🤍' if val == 'good'
-                           else 'Спасибо за честность — учтём и всё поправим.')
+                           FB_THANK_GOOD if val == 'good'
+                           else FB_THANK_BAD)
+
+
+@dp.callback_query(F.data.startswith('fbr:yes:'))
+async def cb_fbr_yes(c: CallbackQuery):
+    """Мастер разрешил отправку отзыва после сеанса."""
+    await c.answer()
+    aid = c.data.split(':', 2)[2]
+    a = next((x for x in STATE['appointments'] if x.get('id') == aid), None)
+    if not a:
+        return
+    try:
+        await c.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await fb_review_accept(a, c.from_user.id)
+
+
+@dp.callback_query(F.data.startswith('fbr:no:'))
+async def cb_fbr_no(c: CallbackQuery, state: FSMContext):
+    """Мастер решил не отправлять отзыв: статус «посетил», просим причину."""
+    await c.answer()
+    aid = c.data.split(':', 2)[2]
+    a = next((x for x in STATE['appointments'] if x.get('id') == aid), None)
+    if not a:
+        return
+    try:
+        await c.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await state.set_state(Book.fbreason)
+    FBREASON[c.from_user.id] = aid
+    await fb_review_decline(a, c.from_user.id)
+
+
+@dp.message(Book.fbreason)
+async def h_fbreason(m: Message, state: FSMContext):
+    if await menu_action(m, state):
+        FBREASON.pop(m.chat.id, None)
+        return
+    aid = FBREASON.pop(m.chat.id, None)
+    await state.clear()
+    if not aid:
+        return
+    if aid == 'TEST':
+        await m.answer(FB_REASON_OK + '\n(тест завершён — в настоящем сеансе причина сохранится в карточке записи)')
+        return
+    a = next((x for x in STATE['appointments'] if x.get('id') == aid), None)
+    if a and await fb_decline_reason(a, m.text or ''):
+        await m.answer(FB_REASON_OK)
+
+
+@dp.message(Command('fbtest', ignore_case=True))
+async def cmd_fbtest(m: Message):
+    """П.3-докрутка: настоящая отправка цепочки отзыва, но весь поток — в чат поддержки.
+    Данные тестовые, базу не трогаем; тексты и кнопки — как в настоящей цепочке."""
+    if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
+        return
+    to = SUPPORT_CHAT_ID or m.chat.id
+    txt = ('🧪 Тест цепочки отзыва (данные тестовые):\n\n'
+           + FB_Q_TXT % ('Тест-клиент', 'Оформление бровей', bc.now_ds(), '17:00'))
+    try:
+        await bot.send_message(to, txt,
+                               reply_markup=kb([[InlineKeyboardButton(text='📨 Отправить отзыв', callback_data='tbr:yes'),
+                                                 InlineKeyboardButton(text='🚫 Не отправлять', callback_data='tbr:no')]]))
+        await log_event('bot', 'fbtest', 'запущен тест цепочки отзыва')
+        if m.chat.id != to:
+            await m.answer('🧪 Тест запущен — весь поток пришёл в чат поддержки.')
+    except Exception as e:
+        await m.answer('(тест) Не получилось отправить: %s' % e)
+
+
+@dp.callback_query(F.data == 'tbr:yes')
+async def cb_tbr_yes(c: CallbackQuery):
+    """Тест: этап 2 — настоящий опрос, но в чат поддержки."""
+    await c.answer()
+    to = SUPPORT_CHAT_ID or c.from_user.id
+    try:
+        await c.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    try:
+        await bot.send_message(to, FB_MSG_TXT,
+                               reply_markup=kb([[InlineKeyboardButton(text='👍 Понравилось', callback_data='tb:good'),
+                                                 InlineKeyboardButton(text='👎 Не очень', callback_data='tb:bad')]]))
+        await bot.send_message(to, '(тест) В настоящем режиме этот опрос уходит клиенту, ответ сохранится в базе.')
+        await log_event('bot', 'fbtest', 'этап 2: опрос доставлен в чат поддержки')
+    except Exception as e:
+        await bot.send_message(to, '(тест) Не получилось: %s' % e)
+
+
+@dp.callback_query(F.data == 'tbr:no')
+async def cb_tbr_no(c: CallbackQuery, state: FSMContext):
+    """Тест: этап 2 — настоящий запрос причины, но в чат поддержки (причина не сохраняется)."""
+    await c.answer()
+    to = SUPPORT_CHAT_ID or c.from_user.id
+    try:
+        await c.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await state.set_state(Book.fbreason)
+    FBREASON[c.from_user.id] = 'TEST'
+    try:
+        await bot.send_message(to, FB_DECLINE_TXT)
+        await log_event('bot', 'fbtest', 'этап 2: запрос причины доставлен в чат поддержки')
+    except Exception as e:
+        await bot.send_message(to, '(тест) Не получилось: %s' % e)
+
+
+@dp.callback_query(F.data == 'tb:good')
+async def cb_tb_good(c: CallbackQuery):
+    await _cb_tbr_fb(c, 'good')
+
+
+@dp.callback_query(F.data == 'tb:bad')
+async def cb_tb_bad(c: CallbackQuery):
+    await _cb_tbr_fb(c, 'bad')
+
+
+async def _cb_tbr_fb(c: CallbackQuery, val: str):
+    """Тест: настоящий ответ на 👍/👎, но в чат поддержки."""
+    await c.answer()
+    to = SUPPORT_CHAT_ID or c.from_user.id
+    try:
+        await c.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await bot.send_message(to, (FB_THANK_GOOD if val == 'good' else FB_THANK_BAD)
+                           + '\n(тест завершён — настоящая отправка работает)')
 
 
 async def do_spend(chat, appt_id, spend):
@@ -1817,7 +1946,7 @@ def _st_static_handlers():
         covered = cb in handlers or any(cb.startswith(h) for h in handlers)
         if not covered:
             problems.append('callback «%s» без обработчика' % cb)
-    for state_name in ('contact', 'name', 'phone', 'bday', 'promo', 'tech', 'spend'):
+    for state_name in ('contact', 'name', 'phone', 'bday', 'promo', 'tech', 'spend', 'fbreason'):
         if '@dp.message(Book.%s)' % state_name not in src:
             problems.append('состояние Book.%s без обработчика' % state_name)
     return problems
@@ -2042,30 +2171,57 @@ async def _chain_reminders(st, ctx):
 
 
 async def _chain_feedback(st, ctx):
-    """Отзыв после визита: done-запись получает опрос ровно один раз, ответ сохраняется."""
+    """Отзыв после сеанса: конец сеанса — вопрос мастеру; отказ — «посетил»+пометка,
+    отправка — опрос на «Вы», ответ сохраняется."""
     cl = _st_client(st, ST_CHAT_B, 'Пётр Тестовый')
     _, svc = _st_first_service(st)
-    a = {'id': 'st-fb1', 'date': bc.now_ds(), 'start': '17:00', 'dur': 30,
-         'serviceId': svc['id'] if svc else 'x', 'price': 1000, 'status': 'done', 'note': '',
-         'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0, 'source': 'bot',
-         'tg': ST_CHAT_B, 'remind2h': False, 'remind1d': True, 'notified': True, 'feedback': ''}
-    st['appointments'].append(a)
+    def _a(idn, status):
+        return {'id': idn, 'date': bc.now_ds(), 'start': '00:00', 'dur': 30,
+                'serviceId': svc['id'] if svc else 'x', 'price': 1000, 'status': status, 'note': '',
+                'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0, 'source': 'bot',
+                'tg': ST_CHAT_B, 'remind2h': False, 'remind1d': True, 'notified': True, 'feedback': ''}
+    a1 = _a('st-fb1', 'confirmed')
+    st['appointments'].append(a1)
+    before = len(ctx['admins'])
+    await fb_review_request(a1)
+    if a1.get('feedback') != 'admin_pending':
+        return False, 'конец сеанса не зафиксирован (admin_pending)'
+    if len(ctx['admins']) <= before:
+        return False, 'вопрос мастеру не отправлен'
+    before = len(ctx['admins'])
+    await fb_review_request(a1)
+    if len(ctx['admins']) > before:
+        return False, 'вопрос мастеру отправлен повторно (дубль)'
+    await fb_review_decline(a1, ST_CHAT_B)
+    if a1.get('status') != 'done':
+        return False, 'при отказе статус не стал «посетил»'
+    if a1.get('feedback') != 'skipped':
+        return False, 'при отказе нет пометки skipped'
+    if '🚫 отзыв' not in (a1.get('note') or ''):
+        return False, 'пометка об отказе не записана в примечание'
+    if not await fb_decline_reason(a1, 'клиент не пришёл'):
+        return False, 'причина отказа не сохранилась'
+    if 'клиент не пришёл' not in (a1.get('note') or ''):
+        return False, 'причина не записана в примечание'
+    a2 = _a('st-fb2', 'new')
+    st['appointments'].append(a2)
+    await fb_review_request(a2)
+    if a2.get('feedback') != 'admin_pending':
+        return False, 'вопрос по второй записи не зафиксирован'
     before = len(ctx['inbox'])
-    await maybe_feedback(a)
-    if len(ctx['inbox']) <= before:
-        return False, 'опрос после визита не отправлен'
-    if a.get('feedback') != 'asked':
-        return False, 'флаг feedback не стал asked'
-    before = len(ctx['inbox'])
-    await maybe_feedback(a)
-    if len(ctx['inbox']) > before:
-        return False, 'опрос отправлен повторно (дубль)'
-    await fb_apply(a, 'bad')
-    if a.get('feedback') != 'bad':
+    await fb_review_accept(a2, ST_CHAT_B)
+    if a2.get('status') != 'done':
+        return False, 'при отправке статус не стал «посетил»'
+    if a2.get('feedback') != 'asked':
+        return False, 'опрос не помечен asked'
+    if not any('Благодарим за визит' in (t or '') for _, t in ctx['inbox'][before:]):
+        return False, 'текст опроса не на «Вы»'
+    await fb_apply(a2, 'good')
+    if a2.get('feedback') != 'good':
         return False, 'ответ клиента не сохранился'
     if not any('Отзыв' in x for x in ctx['admins']):
         return False, 'админ не получил отзыв'
-    return True, 'опрос после визита уходит ровно один раз, ответ сохраняется'
+    return True, 'конец сеанса → вопрос мастеру; отказ — «посетил»+пометка; отправка — опрос на «Вы»'
 
 
 async def _chain_invite(st, ctx):
@@ -2192,7 +2348,7 @@ async def run_selftest():
     real_bot = bot
     st_g = ('bot', 'STATE', 'sb_upsert_one', 'refresh', 'send_admin', 'send_support',
             'notify_fail', 'open_ticket', 'PENDING', 'KNOWN_APPTS', 'KNOWN_STATUS',
-            'FEEDBACK_ASKED', 'SUPPORT_CHAT_ID', 'SUPPORT_LAST')
+            'FEEDBACK_ASKED', 'FBREASON', 'SUPPORT_CHAT_ID', 'SUPPORT_LAST')
     saved = {k: globals()[k] for k in st_g}
     st = {
         'services': copy.deepcopy(saved['STATE'].get('services') or []),
@@ -2207,7 +2363,7 @@ async def run_selftest():
     async def fake_upsert(table, row):
         ups.append((table, row))
 
-    async def fake_admin(text):
+    async def fake_admin(text, reply_markup=None):
         admins.append(text)
 
     async def fake_support(text):
@@ -2226,7 +2382,7 @@ async def run_selftest():
         'bot': fake_bot, 'STATE': st, 'sb_upsert_one': fake_upsert, 'refresh': fake_refresh,
         'send_admin': fake_admin, 'send_support': fake_support, 'notify_fail': fake_fail,
         'open_ticket': fake_ticket, 'PENDING': {}, 'KNOWN_APPTS': set(), 'KNOWN_STATUS': {},
-        'FEEDBACK_ASKED': set(), 'TESTFAIL_ARMED': False,
+        'FEEDBACK_ASKED': set(), 'TESTFAIL_ARMED': False, 'FBREASON': {},
         'SUPPORT_CHAT_ID': ST_CHAT_B,
     })
 
@@ -2463,18 +2619,16 @@ FEEDBACK_ASKED = set()
 
 
 async def maybe_feedback(a):
-    """Отзыв после визита: при статусе done — спросить клиента, понравилось ли.
-    Флаг — в поле feedback записи: '' — не спрашивали, 'asked' — опрос отправлен,
-    'good'/'bad' — ответ клиента. Опрос только свежим визитам (сегодня/вчера).
-    Текст сообщения временный — финальный текст в отложенных (составить отдельно)."""
+    """Отправить клиенту опрос после визита. Вызывается только по решению мастера
+    (fb_review_accept). Флаг — в поле feedback записи: '' — не спрашивали,
+    'admin_pending' — ждём решения мастера, 'asked' — опрос отправлен,
+    'good'/'bad' — ответ клиента, 'skipped' — мастер отказал. Опрос только
+    свежим визитам (сегодня/вчера). Текст — официальный, обращение на «Вы»."""
     if a.get('status') != 'done' or a.get('feedback') or not a.get('tg'):
         return
     if a.get('date') and a['date'] < bc.shift_ds(bc.now_ds(), -1):
         return
     aid = a.get('id') or ''
-    if aid in FEEDBACK_ASKED:
-        return
-    FEEDBACK_ASKED.add(aid)
     a['feedback'] = 'asked'
     try:
         await sb_upsert_one('appointments', a)
@@ -2482,7 +2636,7 @@ async def maybe_feedback(a):
         log.warning('не удалось пометить feedback asked: %s', ue)
     try:
         await bot.send_message(a['tg'],
-                               'Спасибо, что были! Понравилось ли всё? 👇',
+                               FB_MSG_TXT,
                                reply_markup=kb([[InlineKeyboardButton(text='👍 Понравилось', callback_data='fb:good:' + aid),
                                                  InlineKeyboardButton(text='👎 Не очень', callback_data='fb:bad:' + aid)]]))
         await log_event('bot', 'feedback_asked', 'опрос после визита: %s %s' % (a.get('date'), a.get('start')))
@@ -2506,6 +2660,115 @@ async def fb_apply(a, val):
                         bc.fmt_day(a.get('date') or '')))
 
 
+# Тексты цепочки отзыва после сеанса — общие для настоящей логики и команды /fbtest (не дублируем).
+FB_Q_TXT = '⏰ Время сеанса подошло к концу: %s, %s — %s, %s.\nДопустить клиента до отзыва?'
+FB_MSG_TXT = 'Здравствуйте! Благодарим за визит в студию «Культура». Как всё прошло? 👇'
+FB_THANK_GOOD = 'Благодарим за обратную связь! Будем рады видеть Вас снова 🤍'
+FB_THANK_BAD = 'Благодарим за честность — всё учтём.'
+FB_DECLINE_TXT = ('Готово — клиент отзыва не получит, запись отмечена как «посетил».\n'
+                  'Напишите одной строкой, почему — причина сохранится в карточке записи. Можно не отвечать.')
+FB_REASON_OK = 'Готово, причина записана в карточке записи.'
+FBREASON = {}  # chat_id -> id записи, по которой мастер объясняет отказ от отзыва ('TEST' — тест /fbtest)
+
+
+async def fb_review_request(a):
+    """Конец сеанса: спросить мастера, допустить ли клиента до отзыва.
+    Флаг решения — в поле feedback записи: '' -> 'admin_pending'."""
+    if a.get('feedback') or a.get('status') in ('canceled', 'noshow') or not a.get('tg'):
+        return
+    if a.get('date') and a['date'] < bc.shift_ds(bc.now_ds(), -1):
+        return
+    aid = a.get('id') or ''
+    if aid in FEEDBACK_ASKED:
+        return
+    FEEDBACK_ASKED.add(aid)
+    a['feedback'] = 'admin_pending'
+    try:
+        await sb_upsert_one('appointments', a)
+    except Exception as ue:
+        log.warning('не удалось пометить admin_pending: %s', ue)
+    cl = find_client(a.get('clientId'))
+    svc = find_service(a.get('serviceId'))
+    try:
+        await send_admin(FB_Q_TXT
+                         % ((cl or {}).get('name') or '?', (svc or {}).get('name') or '?',
+                            bc.fmt_day(a.get('date') or ''), a.get('start') or ''),
+                         reply_markup=kb([[InlineKeyboardButton(text='📨 Отправить отзыв', callback_data='fbr:yes:' + aid),
+                                           InlineKeyboardButton(text='🚫 Не отправлять', callback_data='fbr:no:' + aid)]]))
+        await log_event('bot', 'feedback_review', 'вопрос мастеру об отзыве: %s %s' % (a.get('date'), a.get('start')))
+    except Exception as e:
+        log.warning('вопрос об отзыве не доставлен: %s', e)
+        await notify_fail('feedback_review', e)
+
+
+async def fb_review_accept(a, chat):
+    """Мастер разрешил отзыв: статус — «посетил», клиенту уходит опрос на «Вы»."""
+    if a.get('feedback') != 'admin_pending':
+        await bot.send_message(chat, 'Решение уже принято или запись изменилась.')
+        return
+    if a.get('status') != 'done':
+        a['status'] = 'done'
+    KNOWN_STATUS[a.get('id')] = 'done'
+    a['feedback'] = ''
+    try:
+        await sb_upsert_one('appointments', a)
+    except Exception as ue:
+        log.warning('не удалось отметить выполнение записи: %s', ue)
+    cl = find_client(a.get('clientId'))
+    svc = find_service(a.get('serviceId'))
+    who = '%s, %s — %s, %s' % ((cl or {}).get('name') or '?', (svc or {}).get('name') or '?',
+                               bc.fmt_day(a.get('date') or ''), a.get('start') or '')
+    if a.get('tg'):
+        await maybe_feedback(a)
+        await send_admin('📨 Отзыв отправлен: %s' % who)
+    else:
+        await send_admin('⚠️ Отзыв не отправить: у клиента нет Telegram. Статус записи — «посетил»: %s' % who)
+    await log_event('bot', 'feedback_accepted', 'отзыв отправлен по решению мастера: %s %s' % (a.get('date'), a.get('start')))
+
+
+async def fb_review_decline(a, chat):
+    """Мастер решил не отправлять отзыв: статус — «посетил», пометка в примечании."""
+    if a.get('feedback') != 'admin_pending':
+        await bot.send_message(chat, 'Решение уже принято или запись изменилась.')
+        return
+    if a.get('status') != 'done':
+        a['status'] = 'done'
+    KNOWN_STATUS[a.get('id')] = 'done'
+    a['feedback'] = 'skipped'
+    note = (a.get('note') or '').strip()
+    a['note'] = (note + (' · ' if note else '') + '🚫 отзыв: решение мастера')[:480]
+    try:
+        await sb_upsert_one('appointments', a)
+    except Exception as ue:
+        log.warning('не удалось сохранить отказ от отзыва: %s', ue)
+    FBREASON[chat] = a.get('id') or ''
+    try:
+        await bot.send_message(chat, FB_DECLINE_TXT)
+    except Exception as e:
+        log.warning('вопрос о причине не доставлен: %s', e)
+    await log_event('bot', 'feedback_skipped', 'отзыв не отправлен по решению мастера: %s %s' % (a.get('date'), a.get('start')))
+
+
+async def fb_decline_reason(a, text):
+    """Причина отказа от отзыва от мастера — в примечание записи (видит только админ)."""
+    reason = (text or '').strip()
+    if not a or not reason:
+        return False
+    note = (a.get('note') or '').strip()
+    if '🚫 отзыв: решение мастера' in note:
+        a['note'] = note.replace('🚫 отзыв: решение мастера', '🚫 отзыв не отправлен: %s' % reason)
+    else:
+        a['note'] = (note + (' · ' if note else '') + '🚫 отзыв не отправлен: %s' % reason)[:480]
+    try:
+        await sb_upsert_one('appointments', a)
+    except Exception as ue:
+        log.warning('не удалось сохранить причину: %s', ue)
+        await notify_fail('feedback_reason', ue)
+        return False
+    await log_event('bot', 'feedback_reason', 'причина отказа: %s' % reason[:80])
+    return True
+
+
 async def watch_pass(first=False):
     global TESTFAIL_ARMED
     if TESTFAIL_ARMED and not first:
@@ -2513,6 +2776,7 @@ async def watch_pass(first=False):
         raise RuntimeError('Тестовая проверка /testfail: настоящая ошибка в обходе записей')
     await refresh()
     now_d = bc.now_ds()
+    now = datetime.now(bc.MOSCOW)
     for a in list(STATE['appointments']):
         aid = a.get('id')
         if not aid:
@@ -2534,8 +2798,15 @@ async def watch_pass(first=False):
             await send_admin('❌ Запись отменена (панель): %s, %s — %s'
                              % (bc.fmt_day(a.get('date') or ''), a.get('start') or '',
                                 (svc or {}).get('name') or '?'))
-        if st == 'done':
-            await maybe_feedback(a)
+        if st in ('new', 'confirmed', 'done'):
+            try:
+                end_dt = datetime.strptime('%s %s' % (a.get('date'), a.get('start') or ''),
+                                           '%Y-%m-%d %H:%M').replace(tzinfo=bc.MOSCOW) \
+                    + timedelta(minutes=int(a.get('dur') or 0))
+            except Exception:
+                continue
+            if now >= end_dt:
+                await fb_review_request(a)
 
 
 async def appts_watch_loop():
@@ -2728,6 +2999,7 @@ MANUAL_TXT = (
     '• /diag — база, пинги, фоновые задачи, поддержка. Ожидание: все секции ✅\n'
     '• /selftest — самопроверка всех цепочек бота. Ожидание: ✅ у всех\n'
     '• /testfail — живая проверка «🚨 Сбой бота»: обход записей уронится настоящей ошибкой, уведомление придёт в течение минуты\n\n'
+    '• /fbtest — тест цепочки отзыва: настоящая отправка, но в чат поддержки\n\n'
     '2️⃣ Записи\n'
     '• /check — записи на сегодня и завтра + кандидаты на приглашение\n'
     '• Панель → «Все записи»: фильтры, сортировка, группировка по дням, клик → карточка записи и клиента\n\n'
@@ -2809,6 +3081,7 @@ async def cmd_helpsup(m: Message):
                    '/manual — ручные проверки всех функций по шагам\n'
                    '/remindnow — кому уйдут напоминания прямо сейчас\n'
                    '/testfail — живая проверка «🚨 Сбой бота»: настоящая ошибка в обходе записей, уведомление в течение минуты\n\n'
+                   '/fbtest — тест цепочки отзыва: настоящая отправка, но в чат поддержки\n\n'
                    'Ответ клиенту: напиши обычным текстом в этом чате — уйдёт в его открытый чат поддержки.\n\n'
                    'Если бот сломается — здесь появится «🚨 Сбой бота» с деталями.')
 
@@ -2924,6 +3197,7 @@ async def setup_commands():
         BotCommand(command='manual', description='Ручные проверки по шагам'),
         BotCommand(command='remindnow', description='Напоминания: предпросмотр'),
         BotCommand(command='testfail', description='Тест «Сбой бота»'),
+        BotCommand(command='fbtest', description='Тест отзыва (в поддержку)'),
     ]
     try:
         await bot.set_my_commands(common)
