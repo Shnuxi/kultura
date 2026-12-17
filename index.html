@@ -327,6 +327,29 @@ main{max-width:1080px;margin:0 auto;padding:28px 20px 80px}
       <option value="done">Выполнена</option><option value="canceled">Отменена</option>
       <option value="noshow">Не пришёл</option></select></div>
     <div class="fld"><label>Заметка</label><textarea id="a-note" rows="2"></textarea></div>
+    <div class="fld" id="a-pay-wrap">
+      <label>Оплата</label>
+      <div class="two">
+        <select id="a-pay-status">
+          <option value="">не отмечено</option>
+          <option value="unpaid">не оплачено</option>
+          <option value="deposit">предоплата</option>
+          <option value="paid">оплачено</option>
+        </select>
+        <select id="a-pay-method">
+          <option value="">способ —</option>
+          <option value="cash">наличные</option>
+          <option value="transfer">перевод</option>
+          <option value="promo">промокод</option>
+          <option value="cert">сертификат</option>
+          <option value="mixed">совмещённый</option>
+        </select>
+      </div>
+      <div class="two" style="margin-top:6px">
+        <input type="number" id="a-pay-amount" min="0" placeholder="Сумма деньгами, ₽">
+        <input id="a-pay-note" placeholder="Комментарий (сертификат, промокод…)">
+      </div>
+    </div>
     <div class="actions">
       <button class="btn" id="a-save">Сохранить</button>
       <button class="btn ghost" id="a-cancel">Отмена</button>
@@ -479,6 +502,8 @@ main{max-width:1080px;margin:0 auto;padding:28px 20px 80px}
 'use strict';
 var LS_KEY='browcrm_v1';
 var STATUSES={new:'Новая',confirmed:'Подтверждена',done:'Выполнена',canceled:'Отменена',noshow:'Не пришёл'};
+var PAY_STATUSES={unpaid:'не оплачено',deposit:'предоплата',paid:'оплачено'};
+var PAY_METHODS={cash:'наличные',transfer:'перевод',promo:'промокод',cert:'сертификат',mixed:'совмещённый'};
 var STATUS_COLORS={new:'#d93025',confirmed:'#4caf50',done:'#385c43',canceled:'#9a9188',noshow:'#8a6a4f'};
 var STATUS_BG={new:'#f9e5e2',confirmed:'#e5f2e6',done:'#e5ebe5',canceled:'#efedea',noshow:'#efe9e2'};
 var DAY_NAMES=['Пн','Вт','Ср','Чт','Пт','Сб','Вс'];
@@ -986,6 +1011,11 @@ function openApptModal(id,presetDate,presetTime){
   document.getElementById('a-status').value=a?a.status:'new';
   document.getElementById('a-note').value=a?(a.note||''):'';
   document.getElementById('a-bonus').value=a?(a.bonusSpent||0):0;
+  document.getElementById('a-pay-status').value=a?(a.payment_status||''):'';
+  document.getElementById('a-pay-method').value=a?(a.payment_method||''):'';
+  document.getElementById('a-pay-amount').value=a&&a.payment_amount?a.payment_amount:'';
+  document.getElementById('a-pay-note').value=a?(a.payment_note||''):'';
+  if(a&&a.payment_status&&!a.payment_amount){var _pa=(+a.price||0)-(+a.bonusSpent||0);document.getElementById('a-pay-amount').value=_pa>0?_pa:'';}
   document.getElementById('a-delete').classList.toggle('hidden',!a);
   show('modal-appt');
   quietApplied=false;
@@ -1079,7 +1109,8 @@ document.getElementById('a-save').onclick=function(){
     note=(note?note+' · ':'')+'🎂 скидка ДР −10%';
     document.getElementById('a-note').value=note;
   }
-  var appt={id:editing.appt?editing.appt.id:uid(),date:date,start:time,dur:dur,serviceId:serviceId,price:price,status:status,note:note,clientId:clientId,bonusEarned:earned,bonusSpent:(status==='canceled'||status==='noshow')?0:bonusSpent};
+  var paySt=document.getElementById('a-pay-status').value;
+  var appt=Object.assign({},editing.appt||{},{id:editing.appt?editing.appt.id:uid(),date:date,start:time,dur:dur,serviceId:serviceId,price:price,status:status,note:note,clientId:clientId,bonusEarned:earned,bonusSpent:(status==='canceled'||status==='noshow')?0:bonusSpent,payment_status:paySt,payment_method:paySt?document.getElementById('a-pay-method').value:'',payment_amount:paySt?(+document.getElementById('a-pay-amount').value||0):0,payment_note:paySt?document.getElementById('a-pay-note').value.trim():''});
   var conflict=state.appointments.some(function(x){return x.id!==appt.id&&x.status!=='canceled'&&x.status!=='noshow'&&overlaps(x,appt);});
   if(conflict&&!confirm('Это время пересекается с другой записью. Всё равно сохранить?'))return;
   if(!conflict&&pauseBlocked(appt.date,appt.start,appt.dur,appt.id)&&!confirm('Между записями нужен перерыв '+(state.settings.pause||0)+' мин. Всё равно сохранить?'))return;
@@ -1716,6 +1747,24 @@ function renderReports(){
       html+='<div class="r-bar-row"><span class="r-lbl">'+w.label+'</span><div class="r-bar"><div style="width:'+pct+'%"></div></div><span class="r-val">'+fmtMoney(w.rev)+'</span></div>';
     });
   }
+  var perMon={};
+  state.appointments.forEach(function(a){
+    if(!a||!a.date||a.status==='canceled'||a.status==='noshow')return;
+    if(!a.payment_status||a.payment_status==='unpaid')return;
+    var k=String(a.date).slice(0,7);
+    var pm=perMon[k]||(perMon[k]={paid:0,dep:0});
+    var amt=+a.payment_amount||0;
+    if(a.payment_status==='deposit')pm.dep+=amt;else pm.paid+=amt;
+  });
+  var months=Object.keys(perMon).sort().reverse();
+  if(months.length){
+    html+='<div class="sec-h">Поступления по месяцам</div>';
+    months.forEach(function(k){
+      var pm=perMon[k];
+      var sub='оплачено '+fmtMoney(pm.paid)+(pm.dep?' · предоплата '+fmtMoney(pm.dep):'');
+      html+='<div class="list-item"><div class="grow">'+k.slice(5,7)+'.'+k.slice(0,4)+'<div style="color:var(--muted);font-size:13px">'+sub+'</div></div><b>'+fmtMoney(pm.paid+pm.dep)+'</b></div>';
+    });
+  }
   var perSvc={};
   done.forEach(function(a){var sv=serviceOf(a);var nm=sv?sv.name:'—';perSvc[nm]=perSvc[nm]||{n:0,sum:0};perSvc[nm].n++;perSvc[nm].sum+=(+a.price||0);});
   var topSvc=Object.keys(perSvc).map(function(k){return {name:k,n:perSvc[k].n,sum:perSvc[k].sum};}).sort(function(x,y){return y.sum-x.sum;}).slice(0,5);
@@ -1763,7 +1812,9 @@ function openVisit(id){
   if(!visitEditing)return;
   var a=visitEditing;
   var sv=serviceOf(a);var cl=byId(a.clientId,state.clients);
-  document.getElementById('v-info').innerHTML=esc(cl?cl.name:'—')+' · '+esc(sv?sv.name:'—')+' · '+fmtDateHuman(a.date)+' · '+a.start+'–'+toHHMM(toMin(a.start)+(+a.dur))+' · '+fmtMoney(+a.price||0)+' · '+STATUSES[a.status];
+  var payTx='';
+  if(a.payment_status){payTx=' · 💰 '+(PAY_STATUSES[a.payment_status]||a.payment_status)+(a.payment_method?' · '+(PAY_METHODS[a.payment_method]||a.payment_method):'')+(a.payment_amount?' · '+fmtMoney(a.payment_amount):'');}
+  document.getElementById('v-info').innerHTML=esc(cl?cl.name:'—')+' · '+esc(sv?sv.name:'—')+' · '+fmtDateHuman(a.date)+' · '+a.start+'–'+toHHMM(toMin(a.start)+(+a.dur))+' · '+fmtMoney(+a.price||0)+' · '+STATUSES[a.status]+payTx+(a.payment_note?' · '+esc(a.payment_note):'');
   vBefore=a.photoBefore||null;vAfter=a.photoAfter||null;vDirty=false;
   document.getElementById('v-note').value=a.vnote||'';
   refreshVisitPhotos();
@@ -1831,6 +1882,7 @@ function recRender(){
       +'<div class="rec-right"><span class="rec-status" style="color:'+col+';background:'+bg+'">'+esc(label)+'</span>'
       +((+a.bonusEarned||0)?'<div class="rec-src">бонусы +'+a.bonusEarned+'</div>':'')
       +((+a.bonusSpent||0)?'<div class="rec-src">бонусы −'+a.bonusSpent+'</div>':'')
+      +(a.payment_status?'<div class="rec-src">💰 '+(PAY_STATUSES[a.payment_status]||a.payment_status)+(a.payment_method?' · '+(PAY_METHODS[a.payment_method]||a.payment_method):'')+(a.payment_amount?' · '+fmtMoney(a.payment_amount):'')+'</div>':'')
       +'</div></div>';
   });
   if(!n)body='<div class="empty"><span class="big">✦</span>Записей не нашлось — подправь фильтры или нажми «Обновить из базы»</div>';
