@@ -1160,9 +1160,10 @@ async def cb_feedback(c: CallbackQuery):
     except Exception:
         pass
     await fb_apply(a, val)
-    await bot.send_message(c.from_user.id,
-                           FB_THANK_GOOD if val == 'good'
-                           else FB_THANK_BAD)
+    msg = FB_THANK_GOOD if val == 'good' else FB_THANK_BAD
+    if val == 'good' and FB_GOOD_LINKS:
+        msg += '\n\n' + FB_GOOD_LINKS
+    await bot.send_message(c.from_user.id, msg)
 
 
 @dp.callback_query(F.data.startswith('fbr:yes:'))
@@ -2828,6 +2829,9 @@ async def fb_apply(a, val):
 FB_Q_TXT = '⏰ Время сеанса подошло к концу: %s, %s — %s, %s.\nДопустить клиента до отзыва?'
 FB_MSG_TXT = 'Здравствуйте! Благодарим за визит в студию «Культура». Как всё прошло? 👇'
 FB_THANK_GOOD = 'Благодарим за обратную связь! Будем рады видеть Вас снова 🤍'
+# Хвост п.3 (вариант А): блок ссылок после «👍» — Яндекс Карты и ТГ-канал с отзывами.
+# Пока пустой: допишем ссылки, как только они появятся (тогда сюда вставить текст с URL) [user 18.12 10:03].
+FB_GOOD_LINKS = ''
 FB_THANK_BAD = 'Благодарим за честность — всё учтём.'
 FB_DECLINE_TXT = ('Готово — клиент отзыва не получит, запись отмечена как «посетил».\n'
                   'Напишите одной строкой, почему — причина сохранится в карточке записи. Можно не отвечать.')
