@@ -630,6 +630,7 @@ class Book(StatesGroup):
     tech = State()
     spend = State()
     fbreason = State()
+    payamount = State()
 
 
 def header_photo_bytes():
@@ -1196,6 +1197,71 @@ async def cb_fbr_no(c: CallbackQuery, state: FSMContext):
     await fb_review_decline(a, c.from_user.id)
 
 
+@dp.callback_query(F.data.startswith('pay:m:'))
+async def cb_pay_method(c: CallbackQuery):
+    """П.14: мастер выбрал способ оплаты (или пропустил) — следующий шаг: сумма."""
+    await c.answer()
+    parts = c.data.split(':', 3)
+    if len(parts) != 4:
+        return
+    _, _, aid, method = parts
+    a = next((x for x in STATE['appointments'] if x.get('id') == aid), None)
+    if not a:
+        await bot.send_message(c.from_user.id, 'Запись не найдена.')
+        return
+    try:
+        await c.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    if method == 'skip':
+        await fb_review_request(a, lead='Оплата не отмечена (можно позже — в панели).\nДопустить клиента до отзыва?')
+        return
+    cl = find_client(a.get('clientId'))
+    svc = find_service(a.get('serviceId'))
+    who = '%s, %s — %s, %s' % ((cl or {}).get('name') or '?', (svc or {}).get('name') or '?',
+                               bc.fmt_day(a.get('date') or ''), a.get('start') or '')
+    price = max(int(a.get('price') or 0) - int(a.get('bonusSpent') or 0), 0)
+    m_txt = PAY_METHODS_TXT.get(method, method)
+    if method in ('promo', 'cert'):
+        rows = [[InlineKeyboardButton(text='0 ₽ — вся сумма ' + ('промокодом' if method == 'promo' else 'сертификатом'),
+                                      callback_data='pay:s:%s:%s:zero' % (aid, method)),
+                 InlineKeyboardButton(text='✏️ Часть деньгами', callback_data='pay:s:%s:%s:own' % (aid, method))]]
+    elif method == 'mixed':
+        rows = [[InlineKeyboardButton(text='✏️ Ввести сумму деньгами', callback_data='pay:s:%s:%s:own' % (aid, method)),
+                 InlineKeyboardButton(text='0 ₽ — всё сертификатом/промокодом', callback_data='pay:s:%s:%s:zero' % (aid, method))]]
+    else:
+        rows = [[InlineKeyboardButton(text='%s — вся сумма' % bc.fmt_money(price), callback_data='pay:s:%s:%s:auto' % (aid, method)),
+                 InlineKeyboardButton(text='✏️ Другая сумма (частично)', callback_data='pay:s:%s:%s:own' % (aid, method))]]
+    await bot.send_message(c.from_user.id, PAY_SUM_TXT % (who, m_txt), reply_markup=kb(rows))
+
+
+@dp.callback_query(F.data.startswith('pay:s:'))
+async def cb_pay_sum(c: CallbackQuery, state: FSMContext):
+    """П.14: вариант суммы: авто (вся сумма), 0 (всё сертификатом/промокодом) или ручной ввод."""
+    await c.answer()
+    parts = c.data.split(':', 4)
+    if len(parts) != 5:
+        return
+    _, _, aid, method, variant = parts
+    if variant not in ('auto', 'zero', 'own'):
+        return
+    a = next((x for x in STATE['appointments'] if x.get('id') == aid), None)
+    if not a:
+        await bot.send_message(c.from_user.id, 'Запись не найдена.')
+        return
+    try:
+        await c.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    if variant == 'own':
+        await state.set_state(Book.payamount)
+        await state.update_data(paid=aid, pmethod=method)
+        await bot.send_message(c.from_user.id, PAY_OWN_TXT)
+        return
+    price = max(int(a.get('price') or 0) - int(a.get('bonusSpent') or 0), 0)
+    await pay_save(a, method, price if variant == 'auto' else 0)
+
+
 @dp.message(Book.fbreason)
 async def h_fbreason(m: Message, state: FSMContext):
     if await menu_action(m, state):
@@ -1211,6 +1277,33 @@ async def h_fbreason(m: Message, state: FSMContext):
     a = next((x for x in STATE['appointments'] if x.get('id') == aid), None)
     if a and await fb_decline_reason(a, m.text or ''):
         await m.answer(FB_REASON_OK)
+
+
+@dp.message(Book.payamount)
+async def h_payamount(m: Message, state: FSMContext):
+    if await menu_action(m, state):
+        return
+    d = await state.get_data()
+    aid, method = d.get('paid'), d.get('pmethod')
+    if not aid:
+        return
+    text = (m.text or '').strip()
+    if text.lower() in ('отмена', 'cancel'):
+        await state.clear()
+        await m.answer(PAY_CANCEL_TXT)
+        return
+    raw = text.replace(' ', '').replace(',', '.')
+    try:
+        amount = max(0, int(round(float(raw))))
+    except ValueError:
+        await m.answer(PAY_BAD_SUM_TXT)
+        return
+    await state.clear()
+    a = next((x for x in STATE['appointments'] if x.get('id') == aid), None)
+    if not a:
+        await m.answer('Запись не найдена.')
+        return
+    await pay_save(a, method, amount)
 
 
 @dp.message(Command('fbtest', ignore_case=True))
@@ -1967,7 +2060,7 @@ def _st_static_handlers():
         covered = cb in handlers or any(cb.startswith(h) for h in handlers)
         if not covered:
             problems.append('callback «%s» без обработчика' % cb)
-    for state_name in ('contact', 'name', 'phone', 'bday', 'promo', 'tech', 'spend', 'fbreason'):
+    for state_name in ('contact', 'name', 'phone', 'bday', 'promo', 'tech', 'spend', 'fbreason', 'payamount'):
         if '@dp.message(Book.%s)' % state_name not in src:
             problems.append('состояние Book.%s без обработчика' % state_name)
     return problems
@@ -2264,7 +2357,34 @@ async def _chain_payment(st, ctx):
     hit3 = [x for _, x in ctx['inbox'] if '💰 Оплата' in x]
     if len(hit3) < 3:
         return False, 'команда /paytest не показала полный поток (показано: %d)' % len(hit3)
-    return True, 'админ получил: «наличные, 1 000 ₽», «сертификат + примечание» и «оплату убрали»; /paytest показывает весь поток'
+    # П.14: оплата из бота в один заход: конец сеанса → способ (кнопка) → сумма → база → вопрос об отзыве
+    a14 = dict(a, id='st-pay2', payment_status='', payment_method='', payment_amount=0, payment_note='')
+    st['appointments'].append(a14)
+    await pay_review_request(a14)
+    if not any('Как оплатили' in x for x in ctx['admins']):
+        return False, 'вопрос об оплате не отправлен'
+    await cb_pay_method(_STCallback(ST_CHAT_B, 'pay:m:st-pay2:cash', ctx['inbox']))
+    if not any('Сколько деньгами' in x for _, x in ctx['inbox']):
+        return False, 'вопрос о сумме не отправлен'
+    await cb_pay_sum(_STCallback(ST_CHAT_B, 'pay:s:st-pay2:cash:auto', ctx['inbox']), _STFSM())
+    if a14.get('payment_status') != 'paid' or a14.get('payment_method') != 'cash' or int(a14.get('payment_amount') or 0) != 1000:
+        return False, 'оплата из бота не сохранилась (статус/способ/сумма)'
+    if a14.get('feedback') != 'admin_pending':
+        return False, 'после оплаты не задан вопрос об отзыве'
+    if KNOWN_PAY.get('st-pay2') != ('paid', 'cash', 1000, ''):
+        return False, 'KNOWN_PAY не обновлён — дозор пошлёт повторное уведомление'
+    # ручной ввод суммы (совмещённый)
+    a15 = dict(a, id='st-pay3', payment_status='', payment_method='', payment_amount=0)
+    st['appointments'].append(a15)
+    await cb_pay_method(_STCallback(ST_CHAT_B, 'pay:m:st-pay3:mixed', ctx['inbox']))
+    fsm14 = _STFSM()
+    await cb_pay_sum(_STCallback(ST_CHAT_B, 'pay:s:st-pay3:mixed:own', ctx['inbox']), fsm14)
+    if fsm14.state is not Book.payamount:
+        return False, 'ручной ввод суммы не открыл FSM'
+    await h_payamount(_STMessage(ST_CHAT_B, '400', ctx['inbox']), fsm14)
+    if a15.get('payment_status') != 'paid' or a15.get('payment_method') != 'mixed' or int(a15.get('payment_amount') or 0) != 400:
+        return False, 'ручная сумма не сохранилась'
+    return True, 'админ получил: «наличные, 1 000 ₽», «сертификат + примечание» и «оплату убрали»; /paytest показывает весь поток; оплата из бота: способ + сумма → база и сразу вопрос об отзыве'
 
 
 async def _chain_invite(st, ctx):
@@ -2392,7 +2512,7 @@ async def run_selftest():
     real_bot = bot
     st_g = ('bot', 'STATE', 'sb_upsert_one', 'refresh', 'send_admin', 'send_support',
             'notify_fail', 'open_ticket', 'PENDING', 'KNOWN_APPTS', 'KNOWN_STATUS',
-            'FEEDBACK_ASKED', 'FBREASON', 'SUPPORT_CHAT_ID', 'SUPPORT_LAST')
+            'FEEDBACK_ASKED', 'FBREASON', 'PAY_ASKED', 'SUPPORT_CHAT_ID', 'SUPPORT_LAST')
     saved = {k: globals()[k] for k in st_g}
     st = {
         'services': copy.deepcopy(saved['STATE'].get('services') or []),
@@ -2426,7 +2546,7 @@ async def run_selftest():
         'bot': fake_bot, 'STATE': st, 'sb_upsert_one': fake_upsert, 'refresh': fake_refresh,
         'send_admin': fake_admin, 'send_support': fake_support, 'notify_fail': fake_fail,
         'open_ticket': fake_ticket, 'PENDING': {}, 'KNOWN_APPTS': set(), 'KNOWN_STATUS': {},
-        'FEEDBACK_ASKED': set(), 'TESTFAIL_ARMED': False, 'FBREASON': {},
+        'FEEDBACK_ASKED': set(), 'TESTFAIL_ARMED': False, 'FBREASON': {}, 'PAY_ASKED': set(),
         'SUPPORT_CHAT_ID': ST_CHAT_B,
     })
 
@@ -2714,10 +2834,79 @@ FB_DECLINE_TXT = ('Готово — клиент отзыва не получи�
 FB_REASON_OK = 'Готово, причина записана в карточке записи.'
 FBREASON = {}  # chat_id -> id записи, по которой мастер объясняет отказ от отзыва ('TEST' — тест /fbtest)
 
+# П.14: вопрос об оплате в конце сеанса — мастер отвечает один раз, всё уходит в базу.
+PAY_Q_TXT = ('⏰ Время сеанса подошло к концу: %s, %s — %s, %s.\n'
+             '💰 К оплате %s. Как оплатили? (если уже отмечено в панели — жми «Пропустить»)')
+PAY_SUM_TXT = 'Оплата за: %s\nСпособ: %s. Сколько деньгами?'
+PAY_OWN_TXT = 'Введите сумму деньгами одним числом (например, 1000). «отмена» — не записывать.'
+PAY_CANCEL_TXT = 'Ок, отменено — ничего не записано.'
+PAY_BAD_SUM_TXT = 'Не похоже на сумму. Введите число, например: 1000'
+PAY_METHODS_TXT = {'cash': 'наличные', 'transfer': 'перевод', 'promo': 'промокод',
+                   'cert': 'сертификат', 'mixed': 'совмещённый'}
+PAY_ASKED = set()  # id записей, которым уже задавали вопрос об оплате в конце сеанса
 
-async def fb_review_request(a):
+
+async def pay_review_request(a):
+    """П.14: конец сеанса — спросить мастера об оплате (способ и сумма) и сразу за этим
+    — об отзыве. Если оплата уже отмечена в панели (payment_status заполнен) — вопрос об
+    оплате не показываем. «Пропустить» = не отмечать (можно позже в панели)."""
+    aid = a.get('id') or ''
+    if a.get('feedback') or a.get('status') in ('canceled', 'noshow'):
+        return
+    if a.get('payment_status') in ('paid', 'deposit', 'unpaid'):
+        await fb_review_request(a)
+        return
+    if aid in PAY_ASKED:
+        return
+    if a.get('date') and a['date'] < bc.shift_ds(bc.now_ds(), -1):
+        await fb_review_request(a)
+        return
+    PAY_ASKED.add(aid)
+    cl = find_client(a.get('clientId'))
+    svc = find_service(a.get('serviceId'))
+    price = max(int(a.get('price') or 0) - int(a.get('bonusSpent') or 0), 0)
+    try:
+        await send_admin(PAY_Q_TXT
+                         % ((cl or {}).get('name') or '?', (svc or {}).get('name') or '?',
+                            bc.fmt_day(a.get('date') or ''), a.get('start') or '',
+                            bc.fmt_money(price)),
+                         reply_markup=kb([
+                             [InlineKeyboardButton(text='💵 Наличные', callback_data='pay:m:%s:cash' % aid),
+                              InlineKeyboardButton(text='💳 Перевод', callback_data='pay:m:%s:transfer' % aid)],
+                             [InlineKeyboardButton(text='🎟 Промокод', callback_data='pay:m:%s:promo' % aid),
+                              InlineKeyboardButton(text='🎁 Сертификат', callback_data='pay:m:%s:cert' % aid)],
+                             [InlineKeyboardButton(text='🧩 Совмещённый', callback_data='pay:m:%s:mixed' % aid),
+                              InlineKeyboardButton(text='⏭ Пропустить', callback_data='pay:m:%s:skip' % aid)]]))
+        await log_event('bot', 'payment_review', 'вопрос мастеру об оплате: %s %s' % (a.get('date'), a.get('start')))
+    except Exception as e:
+        log.warning('вопрос об оплате не доставлен: %s', e)
+        await notify_fail('payment_review', e)
+
+
+async def pay_save(a, method, amount):
+    """П.14: сохранить оплату из бота. Повторного уведомления не будет — KNOWN_PAY
+    обновляем сами, чтобы дозор не счёл это внешним изменением. Дальше — вопрос об отзыве."""
+    aid = a.get('id') or ''
+    a['payment_status'] = 'paid'
+    a['payment_method'] = method
+    a['payment_amount'] = int(amount or 0)
+    try:
+        await sb_upsert_one('appointments', a)
+    except Exception as ue:
+        log.warning('не удалось сохранить оплату из бота: %s', ue)
+        await notify_fail('payment_save', ue)
+    KNOWN_PAY[aid] = ('paid', method, int(amount or 0), a.get('payment_note') or '')
+    m_txt = PAY_METHODS_TXT.get(method, method)
+    await log_event('bot', 'payment', 'оплата из бота: %s %s: %s %s'
+                    % (a.get('date'), a.get('start'), m_txt, bc.fmt_money(int(amount or 0))))
+    await fb_review_request(a, lead='✅ Оплата записана: %s, %s.\nДопустить клиента до отзыва?'
+                            % (m_txt, bc.fmt_money(int(amount or 0))))
+
+
+async def fb_review_request(a, lead=None):
     """Конец сеанса: спросить мастера, допустить ли клиента до отзыва.
-    Флаг решения — в поле feedback записи: '' -> 'admin_pending'."""
+    Флаг решения — в поле feedback записи: '' -> 'admin_pending'.
+    lead — текст заголовка: после оплаты из бота сообщаем «Оплата записана», а не повторяем «⏰»."""
     if a.get('feedback') or a.get('status') in ('canceled', 'noshow') or not a.get('tg'):
         return
     if a.get('date') and a['date'] < bc.shift_ds(bc.now_ds(), -1):
@@ -2733,10 +2922,11 @@ async def fb_review_request(a):
         log.warning('не удалось пометить admin_pending: %s', ue)
     cl = find_client(a.get('clientId'))
     svc = find_service(a.get('serviceId'))
+    if lead is None:
+        lead = FB_Q_TXT % ((cl or {}).get('name') or '?', (svc or {}).get('name') or '?',
+                           bc.fmt_day(a.get('date') or ''), a.get('start') or '')
     try:
-        await send_admin(FB_Q_TXT
-                         % ((cl or {}).get('name') or '?', (svc or {}).get('name') or '?',
-                            bc.fmt_day(a.get('date') or ''), a.get('start') or ''),
+        await send_admin(lead,
                          reply_markup=kb([[InlineKeyboardButton(text='📨 Отправить отзыв', callback_data='fbr:yes:' + aid),
                                            InlineKeyboardButton(text='🚫 Не отправлять', callback_data='fbr:no:' + aid)]]))
         await log_event('bot', 'feedback_review', 'вопрос мастеру об отзыве: %s %s' % (a.get('date'), a.get('start')))
@@ -2894,7 +3084,7 @@ async def watch_pass(first=False):
             except Exception:
                 continue
             if now >= end_dt:
-                await fb_review_request(a)
+                await pay_review_request(a)
 
 
 async def appts_watch_loop():
