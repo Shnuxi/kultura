@@ -32,7 +32,8 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (BotCommand, BotCommandScopeChat, BufferedInputFile,
                            CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
-                           KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove)
+                           KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove,
+                           WebAppInfo)
 
 import booking_core as bc
 
@@ -46,6 +47,8 @@ SUPPORT_CHAT_ID = int(os.environ.get('SUPPORT_CHAT_ID') or 0)
 
 SB_URL = 'https://seoysybwquzquszafemm.supabase.co'
 SB_KEY = 'sb_publishable_udJ3Xv0qWUWi0p02E_OGiQ_ImVSq6aP'
+
+MINIAPP_URL = 'https://shnuxi.github.io/kultura/miniapp.html'  # П.2: мини-приложение (GitHub Pages)
 
 STATE = {'clients': [], 'services': [], 'appointments': [], 'settings': {}}
 PENDING = {}  # user_id -> {'name','phone','serviceId','date','time'}
@@ -345,6 +348,7 @@ def main_menu():
         [KeyboardButton(text='✨ Записаться')],
         [KeyboardButton(text='🗓 Мои записи')],
         [KeyboardButton(text='👤 Мой профиль'), KeyboardButton(text='🛟 Техподдержка')],
+        [KeyboardButton(text='🌐 Запись в мини-аппе', web_app=WebAppInfo(url=MINIAPP_URL))],
     ], resize_keyboard=True, is_persistent=True,
        input_field_placeholder='Выберите действие 👇')
 
@@ -2825,7 +2829,7 @@ KNOWN_STATUS = {}
 async def announce_appt(a, missed=False):
     cl = next((c for c in STATE['clients'] if c.get('id') == a.get('clientId')), None)
     svc = next((s for s in STATE['services'] if s.get('id') == a.get('serviceId')), None)
-    tag = 'бот' if a.get('source') == 'bot' else 'панель'
+    tag = {'bot': 'бот', 'miniapp': 'апп'}.get(a.get('source') or '', 'панель')
     await send_admin('📝 %s (%s): %s, %s — %s, %s %s, %s%s'
                      % ('Догоняющая запись' if missed else 'Новая запись', tag,
                         (cl or {}).get('name') or '?', (cl or {}).get('phone') or '?',

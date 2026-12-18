@@ -1,0 +1,652 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Культура by Alexandrova</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{
+  --bg:#f7f5f1; --card:#fbfaf8; --text:#1d1a16; --muted:#a29a90;
+  --border:#e5e0d8; --accent:#8a6a4f; --accent-deep:#6f523a;
+  --accent-soft:#f1ebe4; --danger:#b3463a;
+  --st-new:#d93025; --st-confirmed:#4caf50; --st-done:#385c43;
+  --st-canceled:#9a9188; --st-noshow:#8a6a4f;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:'Manrope',-apple-system,'Segoe UI',Roboto,Arial,sans-serif;
+  background:var(--bg);color:var(--text);font-size:15px;line-height:1.45;
+  padding-bottom:76px;min-height:100vh}
+body.dark{--bg:#211e1b;--card:#2a2622;--text:#f0eae2;--muted:#9a8f83;--border:#3a342d;
+  --accent:#c9a184;--accent-deep:#b58a63;--accent-soft:#332c25}
+button{font-family:inherit}
+input{font-family:inherit}
+#app{padding:16px 14px 10px;max-width:560px;margin:0 auto}
+h1{font-size:19px;margin:2px 0 12px;font-weight:700}
+h2{font-size:16px;margin:2px 0 10px;font-weight:700}
+.sub{color:var(--muted);font-size:13px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px;margin-bottom:10px}
+.card.tap{cursor:pointer}
+.card.tap:active{background:var(--accent-soft)}
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.muted{color:var(--muted);font-size:13px}
+.tag{font-size:12px;color:var(--muted)}
+.btn{display:block;width:100%;padding:13px 14px;border:none;border-radius:12px;
+  background:var(--accent);color:#fff;font-size:15px;font-weight:600;margin-top:8px;cursor:pointer}
+.btn.ghost{background:transparent;color:var(--accent);border:1px solid var(--border)}
+.btn.ghost:active{background:var(--accent-soft)}
+.btn:disabled{opacity:.5}
+.btn-danger{background:transparent;color:var(--danger);border:1px solid var(--border)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(72px,1fr));gap:8px;margin-top:10px}
+.day{padding:9px 4px;border:1px solid var(--border);border-radius:12px;text-align:center;
+  background:var(--card);cursor:pointer;font-size:13px}
+.day b{display:block;font-size:15px}
+.day:active{background:var(--accent-soft)}
+.day.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.slot{padding:11px 4px;border:1px solid var(--border);border-radius:12px;text-align:center;
+  background:var(--card);cursor:pointer;font-weight:600}
+.slot:active{background:var(--accent-soft)}
+.slot.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.slot .q{display:block;font-size:11px;font-weight:500;color:var(--accent)}
+.slot.on .q{color:rgba(255,255,255,.85)}
+.field{display:block;margin-bottom:10px}
+.field span{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
+.field input{width:100%;padding:11px 12px;border:1px solid var(--border);border-radius:10px;
+  background:var(--card);color:var(--text);font-size:15px}
+.field input:focus{outline:none;border-color:var(--accent)}
+.status{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.4px}
+.st-new{color:var(--st-new)} .st-confirmed{color:var(--st-confirmed)}
+.st-done{color:var(--st-done)} .st-canceled{color:var(--st-canceled)}
+.st-noshow{color:var(--st-noshow)}
+.total{font-size:17px;font-weight:700}
+.empty{text-align:center;color:var(--muted);padding:26px 12px;font-size:14px}
+#toast{position:fixed;left:50%;bottom:92px;transform:translateX(-50%);background:var(--text);
+  color:var(--bg);padding:10px 16px;border-radius:12px;font-size:13px;opacity:0;
+  pointer-events:none;transition:opacity .25s;max-width:90%;text-align:center;z-index:50}
+#toast.show{opacity:1}
+nav{position:fixed;bottom:0;left:0;right:0;background:var(--card);border-top:1px solid var(--border);
+  display:flex;padding:6px 0 calc(8px + env(safe-area-inset-bottom));z-index:40}
+nav button{flex:1;border:none;background:none;color:var(--muted);font-size:12px;padding:5px 2px;cursor:pointer}
+nav button b{display:block;font-size:18px;font-weight:400}
+nav button.on{color:var(--accent)}
+.spin{display:inline-block;width:18px;height:18px;border:2px solid var(--border);
+  border-top-color:var(--accent);border-radius:50%;animation:sp 1s linear infinite;vertical-align:-4px}
+@keyframes sp{to{transform:rotate(360deg)}}
+.back{background:none;border:none;color:var(--accent);font-size:14px;padding:6px 2px;cursor:pointer}
+.crumb{display:flex;align-items:center;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+.crumb span{color:var(--muted);font-size:13px}
+hr{border:none;border-top:1px solid var(--border);margin:12px 0}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="toast"></div>
+<nav>
+  <button data-nav="book" class="on"><b>🗓</b>Запись</button>
+  <button data-nav="mine"><b>✅</b>Мои записи</button>
+  <button data-nav="prof"><b>👤</b>Профиль</button>
+</nav>
+<script>
+'use strict';
+// ============ Telegram Mini App «Культура» ============
+// Логика записи — точный перенос booking_core.py (формат панели).
+// Все изменения данных — только через серверные RPC-функции (mini_*.sql),
+// которые проверяют подпись initData Telegram.
+
+const SB_URL = 'https://seoysybwquzquszafemm.supabase.co';
+const SB_KEY = 'sb_publishable_udJ3Xv0qWUWi0p02E_OGiQ_ImVSq6aP';
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
+const INIT = (tg && tg.initData) || '';
+const APP = document.getElementById('app');
+
+// ---------- мелкие помощники ----------
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.classList.add('show');
+  clearTimeout(el._t); el._t = setTimeout(function () { el.classList.remove('show'); }, 2600);
+}
+function busy(on) { document.body._busy = on; }
+function isBusy() { return !!document.body._busy; }
+
+// ---------- копия booking_core ----------
+function toMin(t) { const p = String(t || '').split(':'); return (parseInt(p[0], 10) || 0) * 60 + (parseInt(p[1], 10) || 0); }
+function toHHMM(m) { return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0'); }
+function isoD(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+function shiftDs(ds, n) { const d = new Date(ds + 'T00:00:00'); d.setDate(d.getDate() + n); return isoD(d); }
+function dow0(ds) { const d = new Date(ds + 'T00:00:00'); return (d.getDay() + 6) % 7; }
+const WD = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
+function fmtDay(ds) { const d = new Date(ds + 'T00:00:00'); return WD[dow0(ds)] + ' ' + String(d.getDate()).padStart(2, '0') + '.' + String(d.getMonth() + 1).padStart(2, '0'); }
+function dayHours(st, ds) {
+  const ov = (st.overrides || {})[ds];
+  if (ov) { return (ov.on && ov.start && ov.end) ? [toMin(ov.start), toMin(ov.end)] : null; }
+  const d = (st.days || [])[dow0(ds)];
+  return (d && d.on && d.start && d.end) ? [toMin(d.start), toMin(d.end)] : null;
+}
+function breaksFor(st, ds) {
+  const wd = dow0(ds), out = [];
+  for (const b of (st.breaks || [])) {
+    if (b.date === ds || (b.dow !== undefined && b.dow !== null && b.dow === wd && !b.date)) {
+      if (b.allDay) out.push([-1, 1440, b.label || 'закрыто']);
+      else out.push([toMin(b.start), toMin(b.end), b.label || 'перерыв']);
+    }
+  }
+  return out;
+}
+function slotFree(st, ds, t, dur, appts) {
+  const hh = dayHours(st, ds); if (!hh) return false;
+  if (t < hh[0] || t + dur > hh[1]) return false;
+  for (const br of breaksFor(st, ds)) if (t < br[1] && br[0] < t + dur) return false;
+  const pause = st.pause || 0;
+  for (const a of appts) {
+    if (a.date !== ds || a.status === 'canceled' || a.status === 'noshow') continue;
+    const si = toMin(a.start), ei = si + (a.dur || 30);
+    if (t < ei + pause && si < t + dur) return false;
+  }
+  return true;
+}
+function quietPct(st, t) {
+  const qs = st.quietStart || '', qe = st.quietEnd || '', p = st.quietPct || 0;
+  if (!qs || !qe || p <= 0) return 0;
+  return (toMin(qs) <= t && t < toMin(qe)) ? p : 0;
+}
+function priceWith(price, pct) { return Math.floor(price * (100 - pct) / 100); }
+function slotsForDay(st, ds, appts, dur, step) {
+  step = step || 15;
+  const hh = dayHours(st, ds); if (!hh) return [];
+  const out = []; let t = hh[0];
+  while (t + dur <= hh[1]) { if (slotFree(st, ds, t, dur, appts)) out.push(toHHMM(t)); t += step; }
+  return out;
+}
+function workingDays(st, n, today) {
+  const out = []; const base = new Date(today + 'T00:00:00');
+  for (let i = 0; i < n; i++) { const ds = isoD(new Date(base.getTime() + i * 864e5)); if (dayHours(st, ds)) out.push(ds); }
+  return out;
+}
+function fmtMoney(n) { return Math.round(n).toLocaleString('ru-RU').replace(/\u00a0/g, ' ') + ' ₽'; }
+function fmtPrice(s) {
+  const pt = s.priceType || 'fixed', p = s.price || 0;
+  if (pt === 'from') return 'от ' + fmtMoney(p);
+  if (pt === 'range' && (s.priceTo || 0) > p) return fmtMoney(p) + '–' + fmtMoney(s.priceTo);
+  return fmtMoney(p);
+}
+function phoneKey(r) { const d = String(r || '').replace(/\D/g, ''); return d.length >= 10 ? d.slice(-10) : d; }
+function bdayWindowOk(bday, ds) {
+  if (!bday || bday.length !== 10 || !ds || ds.length !== 10) return false;
+  const b = new Date('2000-' + bday.slice(5) + 'T00:00:00'), d = new Date('2000-' + ds.slice(5) + 'T00:00:00');
+  if (isNaN(b) || isNaN(d)) return false;
+  let diff = Math.round((d - b) / 864e5);
+  if (diff > 180) diff -= 366; if (diff < -180) diff += 366;
+  return diff >= -3 && diff <= 3;
+}
+function checkPromo(code, st) {
+  code = String(code || '').trim().toUpperCase(); if (!code) return [false, 0];
+  for (const pr of (st.promos || [])) if (String(pr.code || '').trim().toUpperCase() === code) return [true, pr.pct || 0];
+  return [false, 0];
+}
+function expHuman(d) {
+  if (!d || d <= 0) return '';
+  if (d === 182 || d === 183) return 'полгода';
+  if (d === 365 || d === 366) return 'год';
+  if (d === 30) return 'месяц';
+  if (d === 90) return 'квартал';
+  return d + ' дн.';
+}
+function bonusState(appts, st, client) {
+  const cid = client.id, evts = [];
+  for (const a of appts) {
+    if (a.clientId !== cid) continue;
+    if (a.status === 'done' && (a.bonusEarned || 0) > 0) evts.push([0, a.date || '', a.bonusEarned]);
+    if (a.status !== 'canceled' && a.status !== 'noshow' && (a.bonusSpent || 0) > 0) evts.push([1, a.date || '', a.bonusSpent]);
+  }
+  for (const x of (client.bonusAdjust || [])) {
+    const amt = x.amount || 0; if (amt) evts.push([amt > 0 ? 0 : 1, x.date || '', Math.abs(amt)]);
+  }
+  evts.sort(function (A, B) { return A[1] < B[1] ? -1 : A[1] > B[1] ? 1 : A[0] - B[0]; });
+  const exp = st.bonusExpireDays || 0, now = ST.today, lim = shiftDs(now, 30);
+  const pool = [];
+  for (const e of evts) {
+    const expiry = exp > 0 ? shiftDs(e[1], exp) : null;
+    if (e[0] === 0) pool.push([e[2], expiry]);
+    else {
+      for (let i = pool.length - 1; i >= 0; i--) if (pool[i][1] && pool[i][1] <= e[1]) pool.splice(i, 1);
+      let rest = e[2];
+      for (const p of pool) { if (rest <= 0) break; const take = Math.min(p[0], rest); p[0] -= take; rest -= take; }
+    }
+  }
+  let bal = 0, es = 0, ed = null;
+  for (const p of pool) {
+    if (p[1] && p[1] <= now) continue;
+    bal += p[0];
+    if (p[0] > 0 && p[1] && p[1] <= lim) { es += p[0]; if (!ed || p[1] < ed) ed = p[1]; }
+  }
+  return { bal: bal, exp_sum: es, exp_date: ed };
+}
+function bonusMaxPct(st) {
+  const raw = st.bonusMaxPct;
+  return raw === undefined || raw === null ? 15 : Math.max(0, Math.min(15, parseInt(raw, 10) || 0));
+}
+const CAT_LABELS = { brows: 'Брови', lashes: 'Ресницы', men: 'Мужское', '': 'Разное' };
+const CAT_EMOJI = { brows: '🪶', lashes: '✨', men: '💈', '': '✦' };
+const STATUS_LABELS = { new: 'новая', confirmed: 'подтверждена', done: 'выполнена', canceled: 'отменена', noshow: 'не пришёл' };
+function bonusRulesText() {
+  const s = ST.settings || {}, rate = s.bonusRate || 0, pct = bonusMaxPct(s), exp = s.bonusExpireDays || 0;
+  const lines = ['🎁 Бонусная программа студии «Культура»', '',
+    '• За каждый выполненный визит возвращается ' + rate + '% от стоимости услуги бонусами.',
+    '• Бонусами можно оплатить до ' + pct + '% стоимости следующего визита.'];
+  if (exp > 0) lines.push('• Бонусы действуют ' + expHuman(exp) + ' с даты визита, затем сгорают. Гасятся старейшие первыми.');
+  else lines.push('• Бонусы не сгорают.');
+  lines.push('• При отмене визита бонусы возвращаются.');
+  lines.push('• Бонусы — это скидка на будущие визиты: на деньги не обмениваются и между клиентами не переносятся.');
+  lines.push('', 'Условия могут меняться — актуальные всегда в этой справке.');
+  return lines.join('\n');
+}
+
+// ---------- состояние ----------
+let ST = { today: isoD(new Date()), now_min: 0, client: null, services: [], settings: {}, appts: [] };
+let TAB = 'book';
+const FLOW = { cat: null, svc: null, day: null, time: null, promo: '', promo_pct: 0, last_id: null };
+let LAST_BS = null;
+
+function findSvc(id) { return ST.services.find(function (s) { return s.id === id; }) || null; }
+function myClient() { return ST.client; }
+
+async function rpc(name, args) {
+  const r = await fetch(SB_URL + '/rest/v1/rpc/' + name, {
+    method: 'POST',
+    headers: { 'apikey': SB_KEY, 'Authorization': 'Bearer ' + SB_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify(args || {})
+  });
+  if (!r.ok) throw new Error('Ошибка связи (' + r.status + '). Попробуйте ещё раз.');
+  return r.json();
+}
+
+async function boot() {
+  APP.innerHTML = '<div class="empty"><span class="spin"></span><div style="margin-top:10px">Загружаем…</div></div>';
+  if (!INIT) {
+    APP.innerHTML = '<div class="card"><h2>Откройте приложение из Telegram</h2>' +
+      '<div class="sub">Кнопка «🌐 Запись в мини-аппе» — в меню бота @KulturaByAlexandrova_bot. ' +
+      'Здесь запись доступна только из чата с ботом — так мы знаем, кому записывать.</div></div>';
+    return;
+  }
+  try {
+    const b = await rpc('mini_bootstrap', { p_init: INIT });
+    if (!b.ok) throw new Error(b.error === 'auth' ? 'Не удалось подтвердить вход. Откройте мини-приложение заново из меню бота.' : (b.error || 'Не удалось загрузить данные.'));
+    ST = {
+      today: b.today, now_min: b.now_min || 0,
+      client: b.client ? { id: b.client.id, name: b.client.data.name || '', phone: b.client.data.phone || '', bday: b.client.data.bday || '', bonusAdjust: b.client.data.bonusAdjust || [] } : null,
+      services: (b.services || []).map(function (s) { return Object.assign({ id: s.id }, s.data); }),
+      settings: b.settings || {},
+      appts: (b.appts || []).map(function (a) { return Object.assign({ id: a.id }, a.data); })
+    };
+    render();
+  } catch (e) {
+    APP.innerHTML = '<div class="card"><h2>Не получилось загрузиться</h2><div class="sub">' + esc(e.message) +
+      '</div><button class="btn" data-act="boot">Попробовать снова</button></div>';
+  }
+}
+
+// ---------- рендер ----------
+function setTab(tab) { TAB = tab; document.querySelectorAll('nav button').forEach(function (b) { b.classList.toggle('on', b.dataset.nav === tab); }); render(); }
+
+function render() {
+  busy(false);
+  if (TAB === 'mine') return renderMine();
+  if (TAB === 'prof') return renderProfile();
+  if (FLOW.svc && FLOW.day && FLOW.time) return renderSummary();
+  if (FLOW.svc && FLOW.day) return renderSlots();
+  if (FLOW.svc) return renderDays();
+  if (FLOW.cat) return renderServices();
+  renderCats();
+}
+
+function backBtn(target, label) {
+  return '<button class="back" data-act="' + target + '">← ' + (label || 'Назад') + '</button>';
+}
+
+function renderCats() {
+  const cats = [];
+  for (const s of ST.services) {
+    const c = s.cat || '';
+    if (cats.indexOf(c) < 0) cats.push(c);
+  }
+  let h = '<h1>Запись</h1><div class="sub">Выберите категорию услуг</div><div style="margin-top:12px">';
+  for (const c of cats) {
+    const list = ST.services.filter(function (s) { return (s.cat || '') === c; });
+    h += '<div class="card tap" data-act="cat:' + esc(c) + '"><div class="row"><div><b>' +
+      (CAT_EMOJI[c] || '✦') + ' ' + esc(CAT_LABELS[c] || 'Разное') + '</b><div class="tag">' +
+      esc(list.map(function (s) { return s.name; }).join(' · ')) + '</div></div><div class="muted">›</div></div></div>';
+  }
+  APP.innerHTML = h + '</div>';
+}
+
+function renderServices() {
+  let h = '<div class="crumb">' + backBtn('home') + '<span>' + esc(CAT_LABELS[FLOW.cat] || 'Разное') + '</span></div><h1>Выберите услугу</h1>';
+  for (const s of ST.services.filter(function (x) { return (x.cat || '') === FLOW.cat; })) {
+    h += '<div class="card tap" data-act="svc:' + esc(s.id) + '">' +
+      '<div class="row"><div><b>' + esc(s.name || '') + '</b>' +
+      (s.sub ? '<div class="tag">' + esc(s.sub) + '</div>' : '') +
+      '<div class="tag">⏳ ' + (s.dur || 30) + ' мин</div></div>' +
+      '<div class="total" style="font-size:15px">' + esc(fmtPrice(s)) + '</div></div></div>';
+  }
+  APP.innerHTML = h;
+}
+
+function renderDays() {
+  const days = workingDays(ST.settings, 14, ST.today);
+  if (!days.length) {
+    APP.innerHTML = '<div class="crumb">' + backBtn('svc:' + FLOW.svc) + '</div><div class="empty">На ближайшие 14 дней записи нет — все дни выходные. Загляните позже ✨</div>';
+    return;
+  }
+  let h = '<div class="crumb">' + backBtn('svc:' + FLOW.svc) + '</div><h1>' + esc(FLOW.svc.name) + '</h1><div class="sub">Выберите день</div><div class="grid">';
+  for (const ds of days) {
+    const d = new Date(ds + 'T00:00:00');
+    h += '<div class="day" data-act="day:' + ds + '"><span>' + WD[dow0(ds)] + '</span><b>' +
+      String(d.getDate()).padStart(2, '0') + '.' + String(d.getMonth() + 1).padStart(2, '0') + '</b></div>';
+  }
+  APP.innerHTML = h + '</div>';
+}
+
+function renderSlots() {
+  const ds = FLOW.day;
+  const slots = slotsForDay(ST.settings, ds, ST.appts, FLOW.svc.dur || 30)
+    .filter(function (s) { return ds !== ST.today || toMin(s) > ST.now_min; });
+  const br = breaksFor(ST.settings, ds).filter(function (b) { return b[2]; });
+  let h = '<div class="crumb">' + backBtn('day') + '<span>' + esc(fmtDay(ds)) + '</span></div>' +
+    '<h1>' + esc(FLOW.svc.name) + '</h1><div class="sub">Выберите время</div>';
+  for (const b of br) h += '<div class="card" style="padding:10px"><span class="muted">🔇 ' + esc(b[2]) + '</span></div>';
+  if (!slots.length) {
+    h += '<div class="empty">В этот день свободных окон нет. Выберите другой день.</div>';
+    APP.innerHTML = h;
+    return;
+  }
+  h += '<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(84px,1fr))">';
+  for (const s of slots) {
+    const q = quietPct(ST.settings, toMin(s));
+    h += '<div class="slot" data-act="time:' + s + '">' + s +
+      (q ? '<span class="q">−' + q + '% тихие часы</span>' : '') + '</div>';
+  }
+  APP.innerHTML = h + '</div>';
+}
+
+function renderSummary() {
+  const cl = myClient();
+  const svc = FLOW.svc;
+  const pct = quietPct(ST.settings, toMin(FLOW.time));
+  let price = priceWith(svc.price || 0, pct);
+  const bdayOk = cl && cl.bday && bdayWindowOk(cl.bday, FLOW.day);
+  let bdayPct = bdayOk ? 10 : 0;
+  if (bdayPct) price = priceWith(price, bdayPct);
+  const promoOk = checkPromo(FLOW.promo, ST.settings);
+  let promoPct = promoOk[0] ? promoOk[1] : 0;
+  if (promoPct) price = priceWith(price, promoPct);
+  FLOW.price = price; FLOW.quiet_pct = pct; FLOW.bday_pct = bdayPct;
+  const st = ST.settings;
+  const rate = (st.bonusOn ? (st.bonusRate || 0) : 0);
+  let line = '⏳ ' + (svc.dur || 30) + ' мин · 💰 <span class="total">' + fmtMoney(price) + '</span>';
+  if (pct) line += '<br><span class="tag">🪶 тихие часы, −' + pct + '%</span>';
+  if (bdayPct) line += '<br><span class="tag">🎂 скидка за день рождения, −' + bdayPct + '%</span>';
+  if (FLOW.promo) line += promoOk[0]
+    ? '<br><span class="tag">🎟 промокод ' + esc(FLOW.promo.toUpperCase()) + ', −' + promoPct + '%</span>'
+    : '<br><span class="tag" style="color:var(--danger)">🎟 промокод не найден</span>';
+  let h = '<div class="crumb">' + backBtn('time') + '<span>Сводка</span></div><h1>Проверьте детали</h1>' +
+    '<div class="card"><b>' + esc(svc.name || '') + '</b>' +
+    '<div>📅 ' + esc(fmtDay(FLOW.day)) + ' · ⏰ ' + esc(FLOW.time) + '</div>' +
+    '<div style="margin-top:6px">' + line + '</div>';
+  if (rate > 0 && price > 0) {
+    h += '<hr><div class="row"><div class="sub">✨ Вернётся бонусами: ' + fmtMoney(price * rate / 100) +
+      ' (+' + rate + '%)' + (st.bonusExpireDays > 0 ? ', сгорают через ' + expHuman(st.bonusExpireDays) : '') +
+      '</div></div>';
+  }
+  h += '<hr>';
+  if (!cl) {
+    h += '<label class="field"><span>Как вас зовут</span><input id="f-name" value=""></label>' +
+      '<label class="field"><span>Телефон</span><input id="f-phone" inputmode="tel" placeholder="+7 ___ ___-__-__"></label>';
+  } else {
+    h += '<div class="row"><span class="muted">👤 ' + esc(cl.name || 'Имя не указано') + '</span>' +
+      '<span class="muted">📞 ' + esc(cl.phone || '—') + '</span></div>';
+  }
+  h += '<div class="row" style="margin-top:4px"><input id="f-promo" placeholder="🎟 Промокод (необязательно)" value="' +
+    esc(FLOW.promo) + '" style="flex:1;padding:11px 12px;border:1px solid var(--border);border-radius:10px;background:var(--card);color:var(--text);font-size:14px">' +
+    '<button class="btn ghost" style="width:auto;margin:0;padding:11px 14px" data-act="promo-apply">Применить</button></div>';
+  h += '<button class="btn" data-act="go">✅ Записаться</button>';
+  APP.innerHTML = h + '</div>';
+}
+
+function renderDone(res) {
+  const svc = FLOW.svc;
+  let h = '<h1>✨ Запись создана</h1><div class="card">' +
+    '<b>' + esc(svc.name) + '</b>' +
+    '<div>📅 ' + esc(fmtDay(FLOW.day)) + ' · ⏰ ' + esc(FLOW.time) + '</div>' +
+    '<div class="total" style="margin-top:6px">' + fmtMoney(res.price || 0) + '</div>';
+  if (res.quiet_pct) h += '<div class="tag">🪶 тихие часы, −' + res.quiet_pct + '%</div>';
+  if (res.bday_pct) h += '<div class="tag">🎂 скидка за день рождения, −' + res.bday_pct + '%</div>';
+  if (res.promo_pct) h += '<div class="tag">🎟 промокод ' + esc(res.promo_code || '') + ', −' + res.promo_pct + '%</div>';
+  h += '<hr><div class="status st-new">новая — нужно подтвердить</div>' +
+    '<div class="sub" style="margin-top:4px">Подтвердите, что время Вам подходит.</div>' +
+    '<button class="btn" data-act="confirm">✅ Подтверждаю</button>' +
+    '<button class="btn ghost" data-act="home">✨ Записаться ещё</button>' +
+    '<button class="btn ghost" data-nav="mine">🗓 Мои записи</button></div>';
+  APP.innerHTML = h;
+}
+
+function renderConfirmed(res) {
+  const svc = FLOW.svc;
+  const cl = myClient();
+  let spent = res.bonus_spent || 0;
+  let h = '<h1>Запись подтверждена ✨</h1><div class="card">' +
+    '<b>' + esc(svc.name) + '</b>' +
+    '<div>📅 ' + esc(fmtDay(FLOW.day)) + ' · ⏰ ' + esc(FLOW.time) + '</div>' +
+    '<div class="total" style="margin-top:6px">' + fmtMoney(res.price - spent) + '</div>' +
+    '<div class="tag">к оплате на месте</div>' +
+    (spent ? '<div class="tag">💸 бонусы: −' + fmtMoney(spent) + '</div>' : '');
+  if (LAST_BS && LAST_BS.max > 0 && (res.rate || 0) > 0) {
+    h += '<hr><div class="sub">Хотите закрыть часть суммы бонусами? На счету ' + fmtMoney(LAST_BS.bal) +
+      ', за этот визит можно списать до ' + fmtMoney(LAST_BS.max) + '.</div>' +
+      '<label class="field"><span>Сумма списания, ₽</span><input id="f-bonus" inputmode="numeric" value="' + LAST_BS.max + '"></label>' +
+      '<button class="btn" data-act="spend">💸 Списать</button>' +
+      '<button class="btn ghost" data-act="spend-all">Всю сумму (' + fmtMoney(LAST_BS.max) + ')</button>' +
+      '<button class="btn ghost" data-act="skip-spend">Не сейчас</button>';
+  } else {
+    h += '<hr><div class="sub">Когда будете готовы — запишитесь снова ✨</div>' +
+      '<button class="btn" data-act="home">✨ Записаться</button>';
+  }
+  APP.innerHTML = h + '</div>';
+}
+
+function renderMine() {
+  const today = ST.today;
+  const mine = ST.appts.slice().sort(function (A, B) { return (A.date + A.start < B.date + B.start) ? -1 : 1; });
+  const future = mine.filter(function (a) { return a.date >= today && (a.status === 'new' || a.status === 'confirmed'); });
+  const past = mine.filter(function (a) { return !(a.date >= today && (a.status === 'new' || a.status === 'confirmed')); }).reverse();
+  let h = '<h1>Мои записи</h1>';
+  if (!mine.length) {
+    h += '<div class="empty">Записей пока нет. Нажмите «Запись», чтобы записаться ✨</div>';
+    APP.innerHTML = h; return;
+  }
+  if (future.length) {
+    h += '<h2>Ближайшие</h2>';
+    for (const a of future) {
+      const svc = findSvc(a.serviceId) || {};
+      h += '<div class="card"><div class="row"><div>' +
+        '<b>' + esc(svc.name || 'Услуга') + '</b>' +
+        '<div>📅 ' + esc(fmtDay(a.date)) + ' · ⏰ ' + esc(a.start) + '</div>' +
+        '<div class="tag">💰 ' + fmtMoney(a.price || 0) +
+        ((a.bonusSpent || 0) > 0 ? ' · 💸 бонусы −' + fmtMoney(a.bonusSpent) : '') +
+        (a.note ? ' · ' + esc(a.note) : '') + '</div></div>' +
+        '<div style="text-align:right"><div class="status st-' + esc(a.status) + '">' + (STATUS_LABELS[a.status] || a.status || '') + '</div>' +
+        (a.status === 'new' ? '<button class="btn ghost" style="width:auto;margin:6px 0 0;padding:8px 12px" data-act="confirm-id:' + esc(a.id) + '">✅ Подтвердить</button>' : '') +
+        '</div></div>' +
+        '<button class="btn ghost btn-danger" style="margin-bottom:0" data-act="ask-cancel:' + esc(a.id) + '">✕ Отменить запись</button>' +
+        '<div id="cc-' + esc(a.id) + '" style="display:none;margin-top:8px"><div class="sub">Отменяем ' +
+        esc(fmtDay(a.date)) + ', ' + esc(a.start) + '?</div>' +
+        '<button class="btn btn-danger" data-act="cancel:' + esc(a.id) + '">Да, отменить</button>' +
+        '<button class="btn ghost" data-act="no-cancel">↩ Оставить</button></div></div>';
+    }
+  }
+  if (past.length) {
+    h += '<h2>Прошедшие</h2>';
+    for (const a of past.slice(0, 20)) {
+      const svc = findSvc(a.serviceId) || {};
+      h += '<div class="card" style="opacity:.75"><div class="row"><div><span class="tag">' +
+        esc(fmtDay(a.date)) + ' · ' + esc(a.start) + '</div><b>' + esc(svc.name || 'Услуга') + '</b>' +
+        '<div class="tag">💰 ' + fmtMoney(a.price || 0) +
+        ((a.bonusSpent || 0) > 0 ? ' · 💸 −' + fmtMoney(a.bonusSpent) : '') +
+        ((a.bonusEarned || 0) > 0 ? ' · ✨ +' + fmtMoney(a.bonusEarned) : '') + '</div></div>' +
+        '<div class="status st-' + esc(a.status) + '">' + (STATUS_LABELS[a.status] || a.status || '') + '</div></div></div>';
+    }
+  }
+  APP.innerHTML = h;
+}
+
+function renderProfile() {
+  const cl = myClient();
+  let h = '<h1>Профиль</h1>';
+  h += '<div class="card">' +
+    '<label class="field"><span>Имя</span><input id="p-name" value="' + esc(cl ? cl.name : '') + '"></label>' +
+    '<label class="field"><span>Телефон</span><input id="p-phone" inputmode="tel" value="' + esc(cl ? cl.phone : '') + '"></label>' +
+    '<label class="field"><span>День рождения (для скидки в окне ±3 дня)</span><input id="p-bday" type="date" value="' + esc(cl ? cl.bday : '') + '"></label>' +
+    '<button class="btn" data-act="profile-save">Сохранить</button></div>';
+  if (cl) {
+    const bs = bonusState(ST.appts, ST.settings, cl);
+    let b = '🎁 <b>Бонусы: ' + fmtMoney(bs.bal) + '</b>';
+    if (bs.exp_sum && bs.exp_date) b += '<div class="sub">Сгорит ' + fmtMoney(bs.exp_sum) + ' до ' + esc(fmtDay(bs.exp_date)) + '</div>';
+    h += '<div class="card"><div class="row"><div>' + b + '</div><div>✨</div></div>' +
+      '<button class="btn ghost" data-act="rules">Правила бонусной программы</button></div>';
+  }
+  h += '<div class="sub" style="text-align:center;padding:8px">Культура by Alexandrova</div>';
+  APP.innerHTML = h;
+}
+
+function renderRules() {
+  APP.innerHTML = '<div class="crumb">' + backBtn('prof') + '<span>Правила</span></div>' +
+    '<div class="card" style="white-space:pre-line">' + esc(bonusRulesText()) + '</div>';
+}
+
+// ---------- действия ----------
+async function actBook(ds, time) {
+  busy(true);
+  const svc = FLOW.svc;
+  const cl = myClient();
+  try {
+    const res = await rpc('mini_book', {
+      p_init: INIT, p_name: cl ? null : (document.getElementById('f-name') || {}).value || null,
+      p_phone: cl ? null : (document.getElementById('f-phone') || {}).value || null,
+      p_service: svc.id, p_date: ds, p_time: time, p_promo: FLOW.promo || null, p_bday: cl ? (cl.bday || null) : null
+    });
+    if (!res.ok) { toast(res.error || 'Не получилось записать.'); render(); return; }
+    FLOW.last_id = res.id;
+    ST.appts.push({
+      id: res.id, date: ds, start: time, dur: svc.dur || 30, serviceId: svc.id,
+      price: res.price, status: 'new', note: '', clientId: res.cid, bonusSpent: 0, source: 'miniapp'
+    });
+    if (!ST.client) {
+      ST.client = { id: res.cid, name: (document.getElementById('f-name') || {}).value || '', phone: (document.getElementById('f-phone') || {}).value || '', bday: '', bonusAdjust: [] };
+    }
+    LAST_BS = bonusState(ST.appts, ST.settings, ST.client);
+    const maxAll = Math.max(0, Math.min(LAST_BS.bal, Math.floor((res.price || 0) * bonusMaxPct(ST.settings) / 100)));
+    LAST_BS.max = maxAll;
+    renderDone(res);
+  } catch (e) { toast(e.message); render(); }
+  busy(false);
+}
+
+async function actConfirm(apptId) {
+  busy(true);
+  try {
+    const res = await rpc('mini_confirm', { p_init: INIT, p_id: apptId });
+    if (!res.ok) { toast(res.error === 'auth' ? 'Сессия устарела — откройте заново из бота.' : 'Не получилось подтвердить.'); render(); return; }
+    const a = ST.appts.find(function (x) { return x.id === apptId; });
+    if (a) a.status = 'confirmed';
+    if (TAB === 'mine') { toast('Запись подтверждена ✨'); render(); return; }
+    LAST_BS = bonusState(ST.appts, ST.settings, ST.client);
+    LAST_BS.max = Math.max(0, Math.min(LAST_BS.bal, Math.floor(((a && a.price) || 0) * bonusMaxPct(ST.settings) / 100)));
+    renderConfirmed({ price: (a && a.price) || FLOW.price || 0, bonus_spent: (a && a.bonusSpent) || 0, rate: (ST.settings.bonusOn ? (ST.settings.bonusRate || 0) : 0) });
+  } catch (e) { toast(e.message); render(); }
+  busy(false);
+}
+
+async function actCancel(apptId) {
+  busy(true);
+  try {
+    const res = await rpc('mini_cancel', { p_init: INIT, p_id: apptId });
+    if (!res.ok) { toast(res.error === 'auth' ? 'Сессия устарела — откройте заново из бота.' : 'Не получилось отменить.'); render(); return; }
+    const a = ST.appts.find(function (x) { return x.id === apptId; });
+    if (a) a.status = 'canceled';
+    toast('Запись отменена ✨');
+    render();
+  } catch (e) { toast(e.message); render(); }
+  busy(false);
+}
+
+async function actSpend(amount) {
+  const appt = ST.appts.find(function (x) { return x.id === FLOW.last_id; });
+  if (!appt) { render(); return; }
+  busy(true);
+  try {
+    const res = await rpc('mini_bonus_spend', { p_init: INIT, p_id: appt.id, p_amount: amount });
+    if (!res.ok) { toast(res.error || 'Не получилось списать.'); render(); return; }
+    appt.bonusSpent = res.bonus_spent;
+    LAST_BS = bonusState(ST.appts, ST.settings, ST.client);
+    LAST_BS.max = 0;
+    toast('Бонусы списаны 💸');
+    renderConfirmed(res);
+  } catch (e) { toast(e.message); render(); }
+  busy(false);
+}
+
+async function actProfileSave() {
+  const name = (document.getElementById('p-name') || {}).value || '';
+  const phone = (document.getElementById('p-phone') || {}).value || '';
+  const bday = (document.getElementById('p-bday') || {}).value || '';
+  if (!phoneKey(phone) || phoneKey(phone).length < 10) { toast('Проверьте телефон — нужно 10 цифр после 7 или 8.'); return; }
+  busy(true);
+  try {
+    const res = await rpc('mini_profile_save', {
+      p_init: INIT, p_name: name.trim() || null, p_phone: phone.trim() || null, p_bday: bday || null
+    });
+    if (!res.ok) { toast(res.error || 'Не получилось сохранить.'); return; }
+    const c = res.client.data;
+    ST.client = { id: res.client.id, name: c.name || '', phone: c.phone || '', bday: c.bday || '', bonusAdjust: c.bonusAdjust || [] };
+    toast('Профиль сохранён ✨');
+    render();
+  } catch (e) { toast(e.message); }
+  busy(false);
+}
+
+// делегирование кликов
+document.addEventListener('click', function (ev) {
+  const t = ev.target.closest('[data-act],[data-nav]');
+  if (!t) return;
+  if (t.dataset.nav) { setTab(t.dataset.nav); return; }
+  const act = t.dataset.act || '';
+  if (isBusy()) return;
+  if (act === 'boot') { boot(); return; }
+  if (act === 'home') { TAB = 'book'; FLOW.cat = null; FLOW.svc = null; FLOW.day = null; FLOW.time = null; FLOW.promo = ''; FLOW.last_id = null; setTab('book'); return; }
+  if (act === 'cat') { FLOW.cat = act.split(':')[1]; return render(); }
+  if (act === 'svc') { FLOW.svc = findSvc(act.split(':')[1]); FLOW.day = null; FLOW.time = null; return render(); }
+  if (act === 'day') { FLOW.day = act.split(':')[1]; return render(); }
+  if (act === 'time') { FLOW.time = act.split(':')[1]; return render(); }
+  if (act === 'promo-apply') { FLOW.promo = ((document.getElementById('f-promo') || {}).value || '').trim(); return render(); }
+  if (act === 'go') { actBook(FLOW.day, FLOW.time); return; }
+  if (act === 'confirm' || act.startsWith('confirm-id:')) {
+    if (act.startsWith('confirm-id:')) { actConfirm(act.split(':')[1]); return; }
+    if (FLOW.last_id) actConfirm(FLOW.last_id);
+    return;
+  }
+  if (act === 'ask-cancel') { document.getElementById('cc-' + act.split(':')[1]).style.display = 'block'; return; }
+  if (act === 'cancel') { actCancel(act.split(':')[1]); return; }
+  if (act === 'no-cancel') { document.querySelectorAll('[id^=cc-]').forEach(function (el) { el.style.display = 'none'; }); return; }
+  if (act === 'spend') { actSpend(parseInt((document.getElementById('f-bonus') || {}).value || 0, 10) || 0); return; }
+  if (act === 'spend-all') { actSpend(LAST_BS.max); return; }
+  if (act === 'skip-spend') { LAST_BS = null; renderConfirmed({ price: FLOW.price, bonus_spent: 0 }); return; }
+  if (act === 'profile-save') { actProfileSave(); return; }
+  if (act === 'rules') { renderRules(); return; }
+});
+
+boot();
+</script>
+</body>
+</html>
