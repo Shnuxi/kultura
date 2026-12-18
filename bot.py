@@ -499,7 +499,9 @@ async def show_summary(chat):
     st = STATE['settings']
     rate = int(st.get('bonusRate') or 0) if st.get('bonusOn') else 0
     if rate > 0 and price > 0:
-        lines.append('✨ Вернётся бонусами: %s (+%d%%)' % (bc.fmt_money(price * rate // 100), rate))
+        exp2 = int(st.get('bonusExpireDays') or 0)
+        lines.append('✨ Вернётся бонусами: %s (+%d%%)' % (bc.fmt_money(price * rate // 100), rate)
+                     + (', сгорают через %s' % exp_human(exp2) if exp2 > 0 else ''))
     lines.append('👤 %s' % (cl.get('name') if cl else p.get('name', '')))
     lines.append('📞 %s' % (cl.get('phone') if cl else p.get('phone', '')))
     rows = [
@@ -575,11 +577,20 @@ async def do_create(chat):
     KNOWN_APPTS.add(appt['id'])
     KNOWN_STATUS[appt['id']] = 'new'
     PENDING.pop(chat, None)
+    st2 = STATE['settings']
+    rate2 = int(st2.get('bonusRate') or 0) if st2.get('bonusOn') else 0
+    exp2 = int(st2.get('bonusExpireDays') or 0)
+    bline = ''
+    if rate2 > 0 and price > 0:
+        bline = ('\n\n✨ За этот визит вернётся %s бонусами (%d%%). '
+                 'Бонусы %s — подробная справка: /bonus'
+                 % (bc.fmt_money(price * rate2 // 100), rate2,
+                    ('действуют %s и затем сгорают' % exp_human(exp2)) if exp2 > 0 else 'не сгорают'))
     msg = ('✨ Готово! Запись создана:\n\n'
            '<b>%s</b> · %s\n'
-           '📅 %s · ⏰ %s\n\n'
+           '📅 %s · ⏰ %s%s\n\n'
            'Подтвердите, что время Вам подходит 👇'
-           % (svc.get('name') or '', bc.fmt_money(price), bc.fmt_day(appt['date']), appt['start']))
+           % (svc.get('name') or '', bc.fmt_money(price), bc.fmt_day(appt['date']), appt['start'], bline))
     await bot.send_message(chat, msg, reply_markup=kb([
         [InlineKeyboardButton(text='✅ Подтверждаю', callback_data='ok:' + appt['id'])],
         [InlineKeyboardButton(text='🚫 Не смогу', callback_data='no:' + appt['id'])],
@@ -1106,6 +1117,49 @@ def bonus_max_spend(price, bal):
     не больше цены и не больше лимита из настройки (дефолт 15%)."""
     price = int(price or 0)
     return max(0, min(int(bal or 0), price, price * bonus_max_pct() // 100))
+
+
+def exp_human(days):
+    """П.11-докрутка: срок сгорания бонусов человеческими словами; иначе — дни."""
+    return {30: 'месяц', 90: 'квартал', 182: 'полгода', 183: 'полгода',
+            365: 'год', 366: 'год'}.get(int(days), '%d дн.' % int(days))
+
+
+def bonus_rules_text(client_id=None):
+    """П.11: правила бонусной программы — цифры берутся из актуальных настроек,
+    чтобы текст никогда не расходился с механикой. client_id — показать личный баланс."""
+    s = STATE.get('settings') or {}
+    rate = int(s.get('bonusRate') or 0)
+    pct = bonus_max_pct()
+    exp = int(s.get('bonusExpireDays') or 0)
+    lines = ['🎁 Бонусная программа студии «Культура»', '',
+             '• За каждый выполненный визит возвращается %d%% от стоимости услуги бонусами.' % rate,
+             '• Бонусами можно оплатить до %d%% стоимости следующего визита.' % pct]
+    if exp > 0:
+        lines.append('• Бонусы действуют %s с даты визита, затем сгорают. Гасятся старейшие первыми.' % exp_human(exp))
+    else:
+        lines.append('• Бонусы не сгорают.')
+    lines += ['• При отмене визита бонусы возвращаются.',
+              '• Бонусы — это скидка на будущие визиты: на деньги не обмениваются и между клиентами не переносятся.',
+              '',
+              'Условия могут меняться — актуальные всегда в этой справке.']
+    if client_id:
+        cl = find_client_by_tg(client_id)
+        if cl:
+            bs = bc.bonus_state(STATE.get('appointments') or [], s, cl)
+            bal = 'Ваш баланс: %s' % bc.fmt_money(bs.get('bal') or 0)
+            if bs.get('exp_sum') and bs.get('exp_date'):
+                bal += '; сгорит %s до %s' % (bc.fmt_money(bs['exp_sum']), bc.fmt_day(bs['exp_date']))
+            lines.insert(2, bal)
+            lines.insert(3, '')
+    return '\n'.join(lines)
+
+
+@dp.message(Command('bonus', ignore_case=True))
+async def cmd_bonus(m: Message):
+    """П.11: правила бонусной программы одним сообщением; для известных клиентов — баланс и сгорание."""
+    await m.answer(bonus_rules_text(m.from_user.id if m.from_user else None))
+    await log_event('bot', 'bonus_rules', 'правила бонусной программы показаны')
 
 
 @dp.callback_query(F.data.startswith('ok:'))
@@ -2263,7 +2317,13 @@ async def _chain_bonus_spend(st, ctx):
         return False, 'ручная сумма прошла выше лимита'
     if not any('не больше' in (x or '') for x in fresh):
         return False, 'нет отказа при превышении лимита'
-    return True, 'баланс %s, списано 150 из 1000 (лимит 15%%), ручная сумма защищена' % bc.fmt_money(bal)
+    await cmd_bonus(_STMessage(ST_CHAT_B, '/bonus', ctx['inbox']))
+    br = [x for _, x in ctx['inbox'] if 'Бонусная программа' in x]
+    if not br:
+        return False, 'правила бонусной программы не показываются по /bonus'
+    if 'баланс' not in br[0].lower():
+        return False, 'в /bonus не показан баланс клиента'
+    return True, 'баланс %s, списано 150 из 1000 (лимит 15%%), ручная сумма защищена; /bonus показывает правила с балансом' % bc.fmt_money(bal)
 
 
 async def _chain_reminders(st, ctx):
@@ -2318,6 +2378,8 @@ async def _chain_feedback(st, ctx):
         return False, 'причина отказа не сохранилась'
     if 'клиент не пришёл' not in (a1.get('note') or ''):
         return False, 'причина не записана в примечание'
+    if 'отзыв не отправлен: клиент не пришёл' not in (cl.get('note') or ''):
+        return False, 'комментарий не появился в карточке клиента (п.13)'
     a2 = _a('st-fb2', 'new')
     st['appointments'].append(a2)
     await fb_review_request(a2)
@@ -2336,7 +2398,7 @@ async def _chain_feedback(st, ctx):
         return False, 'ответ клиента не сохранился'
     if not any('Отзыв' in x for x in ctx['admins']):
         return False, 'админ не получил отзыв'
-    return True, 'конец сеанса → вопрос мастеру; отказ — «посетил»+пометка; отправка — опрос на «Вы»'
+    return True, 'конец сеанса → вопрос мастеру; отказ — «посетил»+пометка, причина и в карточке клиента; отправка — опрос на «Вы»'
 
 
 async def _chain_payment(st, ctx):
@@ -2988,7 +3050,8 @@ async def fb_review_decline(a, chat):
 
 
 async def fb_decline_reason(a, text):
-    """Причина отказа от отзыва от мастера — в примечание записи (видит только админ)."""
+    """Причина отказа от отзыва от мастера — в примечание записи (видит только админ)
+    и в заметку клиента в базе (п.13: строка с датой, append с новой строки)."""
     reason = (text or '').strip()
     if not a or not reason:
         return False
@@ -3003,6 +3066,16 @@ async def fb_decline_reason(a, text):
         log.warning('не удалось сохранить причину: %s', ue)
         await notify_fail('feedback_reason', ue)
         return False
+    cl = find_client(a.get('clientId'))
+    if cl:
+        line = '📅 %s · отзыв не отправлен: %s' % (bc.fmt_day(a.get('date') or ''), reason[:200])
+        cn = (cl.get('note') or '').strip()
+        cl['note'] = (cn + ('\n' if cn else '') + line)[:1000]
+        try:
+            await sb_upsert_one('clients', cl)
+        except Exception as ue:
+            log.warning('не удалось записать комментарий в карточку клиента: %s', ue)
+            await notify_fail('client_note', ue)
     await log_event('bot', 'feedback_reason', 'причина отказа: %s' % reason[:80])
     return True
 
@@ -3364,6 +3437,7 @@ async def cmd_helpsup(m: Message):
                    '/manual — ручные проверки всех функций по шагам\n'
                    '/remindnow — кому уйдут напоминания прямо сейчас\n'
                    '/testfail — живая проверка «🚨 Сбой бота»: настоящая ошибка в обходе записей, уведомление в течение минуты\n\n'
+                   '/bonus — правила бонусной программы (клиентская команда)\n\n'
                    '/fbtest — тест цепочки отзыва: настоящая отправка, но в чат поддержки\n\n'
                    '/paytest — тест уведомления об оплате: настоящий формат, но в чат поддержки\n\n'
                    'Ответ клиенту: напиши обычным текстом в этом чате — уйдёт в его открытый чат поддержки.\n\n'
