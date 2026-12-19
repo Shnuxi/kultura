@@ -273,6 +273,7 @@ async function boot() {
   }
   try {
     const b = await rpc('mini_bootstrap', { p_init: INIT });
+    window.__RAW = b; // DIAG: сырой ответ сервера для отладки
     if (!b.ok) throw new Error(b.error === 'auth' ? 'Не удалось подтвердить вход. Откройте мини-приложение заново из меню бота.' : (b.error || 'Не удалось загрузить данные.'));
     ST = {
       today: b.today, now_min: b.now_min || 0,
@@ -313,6 +314,10 @@ function renderCats() {
     if (cats.indexOf(c) < 0) cats.push(c);
   }
   let h = '<h1>Запись</h1><div class="sub">Выберите категорию услуг</div><div style="margin-top:12px">';
+  if (!ST.services.length) {
+    h += '<div class="card"><b>Диагностика:</b> услуг получено 0. Ответ сервера: <div class="tag" style="word-break:break-all">' +
+      esc(JSON.stringify(window.__RAW || {}).slice(0, 600)) + '</div>— пришли скрин Алисе.</div>';
+  }
   for (const c of cats) {
     const list = ST.services.filter(function (s) { return (s.cat || '') === c; });
     h += '<div class="card tap" data-act="cat:' + esc(c) + '"><div class="row"><div><b>' +
