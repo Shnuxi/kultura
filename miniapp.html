@@ -95,9 +95,15 @@ hr{border:none;border-top:1px solid var(--border);margin:12px 0}
 
 const SB_URL = 'https://seoysybwquzquszafemm.supabase.co';
 const SB_KEY = 'sb_publishable_udJ3Xv0qWUWi0p02E_OGiQ_ImVSq6aP';
+function rawHashData() {
+  const m = (location.hash || '').match(/tgWebAppData=([^&]+)/);
+  if (!m) return '';
+  try { return decodeURIComponent(m[1]); } catch (e) { return ''; }
+}
 const tg = window.Telegram && window.Telegram.WebApp;
 if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
-const INIT = (tg && tg.initData) || '';
+const INIT = (tg && tg.initData) || rawHashData();
+window.__INIT_SRC = (tg && tg.initData) ? 'tg-скрипт' : (INIT ? 'из ссылки' : 'нет');
 const APP = document.getElementById('app');
 
 // ---------- мелкие помощники ----------
@@ -323,7 +329,8 @@ function renderCats() {
   }
   let h = '<h1>Запись</h1><div class="sub">Выберите категорию услуг</div><div style="margin-top:12px">';
   if (!ST.services.length) {
-    h += '<div class="card"><b>Диагностика:</b> INIT: ' + (INIT ? 'есть (' + INIT.length + ' симв.)' : 'ПУСТ') +
+    h += '<div class="card"><b>Диагностика:</b> INIT: ' + (INIT ? 'есть (' + INIT.length + ' симв., источник: ' + (window.__INIT_SRC || '?') + ')' : 'ПУСТ') +
+      '; HASH: ' + ((location.hash || '').slice(0, 80) || 'нет') +
       '; услуг: ' + ST.services.length + '; клиент: ' + (ST.client ? 'есть' : 'нет') +
       '; RAW: ' + esc(JSON.stringify(window.__RAW || null)) +
       '; RAW2: <div class="tag" style="word-break:break-all">' + esc(JSON.stringify(window.__RAW2 || null)) +
