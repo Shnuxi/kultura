@@ -305,7 +305,9 @@ function render() {
   busy(false);
   if (!INIT) {
     APP.innerHTML = '<div class="card"><h2>Откройте приложение из Telegram</h2>' +
-      '<div class="sub">Нажмите кнопку «🌐 Запись в мини-аппе» в меню бота. Если ап открыт, но вход-данные не пришли — закройте его и откройте заново из кнопки бота (или обновите Telegram).</div></div>';
+      '<div class="sub">Нажмите кнопку «🌐 Запись в мини-аппе» в меню бота. Если ап открыт, но вход-данные не пришли — закройте его и откройте заново из кнопки бота.</div>' +
+      '<div class="tag" style="word-break:break-all">HASH: ' + esc((location.hash || '').slice(0, 100) || 'нет') +
+      ' · RAW2: ' + esc(JSON.stringify(window.__RAW2 || null)) + '</div></div>';
     return;
   }
   if (TAB === 'mine') return renderMine();
