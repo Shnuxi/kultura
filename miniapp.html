@@ -259,8 +259,10 @@ async function rpc(name, args) {
     headers: { 'apikey': SB_KEY, 'Authorization': 'Bearer ' + SB_KEY, 'Content-Type': 'application/json' },
     body: JSON.stringify(args || {})
   });
+  const txt = await r.text();
+  window.__RAW2 = { rpc: name, status: r.status, text: String(txt).slice(0, 800) };
   if (!r.ok) throw new Error('Ошибка связи (' + r.status + '). Попробуйте ещё раз.');
-  return r.json();
+  try { return JSON.parse(txt); } catch (e) { throw new Error('Некорректный ответ сервера: ' + String(txt).slice(0, 120)); }
 }
 
 async function boot() {
@@ -285,6 +287,7 @@ async function boot() {
     render();
   } catch (e) {
     APP.innerHTML = '<div class="card"><h2>Не получилось загрузиться</h2><div class="sub">' + esc(e.message) +
+      '</div><div class="tag" style="word-break:break-all">RAW2: ' + esc(JSON.stringify(window.__RAW2 || null)) +
       '</div><button class="btn" data-act="boot">Попробовать снова</button></div>';
   }
 }
@@ -315,8 +318,11 @@ function renderCats() {
   }
   let h = '<h1>Запись</h1><div class="sub">Выберите категорию услуг</div><div style="margin-top:12px">';
   if (!ST.services.length) {
-    h += '<div class="card"><b>Диагностика:</b> услуг получено 0. Ответ сервера: <div class="tag" style="word-break:break-all">' +
-      esc(JSON.stringify(window.__RAW || {}).slice(0, 600)) + '</div>— пришли скрин Алисе.</div>';
+    h += '<div class="card"><b>Диагностика:</b> INIT: ' + (INIT ? 'есть (' + INIT.length + ' симв.)' : 'ПУСТ') +
+      '; услуг: ' + ST.services.length + '; клиент: ' + (ST.client ? 'есть' : 'нет') +
+      '; RAW: ' + esc(JSON.stringify(window.__RAW || null)) +
+      '; RAW2: <div class="tag" style="word-break:break-all">' + esc(JSON.stringify(window.__RAW2 || null)) +
+      '</div>— пришли скрин Алисе.</div>';
   }
   for (const c of cats) {
     const list = ST.services.filter(function (s) { return (s.cat || '') === c; });
