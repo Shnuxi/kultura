@@ -297,6 +297,11 @@ function setTab(tab) { TAB = tab; document.querySelectorAll('nav button').forEac
 
 function render() {
   busy(false);
+  if (!INIT) {
+    APP.innerHTML = '<div class="card"><h2>Откройте приложение из Telegram</h2>' +
+      '<div class="sub">Нажмите кнопку «🌐 Запись в мини-аппе» в меню бота. Если ап открыт, но вход-данные не пришли — закройте его и откройте заново из кнопки бота (или обновите Telegram).</div></div>';
+    return;
+  }
   if (TAB === 'mine') return renderMine();
   if (TAB === 'prof') return renderProfile();
   if (FLOW.svc && FLOW.day && FLOW.time) return renderSummary();
