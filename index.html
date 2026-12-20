@@ -281,10 +281,10 @@ main{max-width:1080px;margin:0 auto;padding:28px 20px 80px}
       <option value="1">Включено</option>
       <option value="0">Выключено</option>
     </select></div>
-    <div class="fld"><label>Процент начисления, % от цены услуги</label><input type="number" id="set-bonus-rate" min="0" max="30" value="5"></div>
+    <div class="fld"><label>Базовый процент начисления, % от цены услуги</label><input type="number" id="set-bonus-rate" min="0" max="30" value="5"></div><div class="fld"><label>Повышенный процент на каждый 8-й визит, % (0 — без повышения)</label><input type="number" id="set-bonus-rate-big" min="0" max="100" value="15"></div>
     <div class="fld"><label>Сгорание бонусов через, дней (полгода = 182; 0 — не сгорают)</label><input type="number" id="set-bonus-expire" min="0" max="3650" value="182"></div>
     <div class="fld"><label>Максимум списания за визит, % цены услуги</label><input type="number" id="set-bonus-maxpct" min="0" max="100" value="30"></div>
-    <p class="hint">Бонусы — отложенная скидка: 1 бонус = 1 ₽, обналичить нельзя. Начисляются за выполненный визит и сгорают через указанный срок после начисления; при записи бонусами можно закрыть не более указанного процента цены. Списание идёт от самых старых бонусов; при отмене записи бонусы возвращаются клиенту.</p>
+    <p class="hint">Бонусы — отложенная скидка: 1 бонус = 1 ₽, обналичить нельзя. Начисляются за выполненный визит (каждый 8-й выполненный визит клиента — по повышенному проценту), сгорают через указанный срок после начисления; при записи бонусами можно закрыть не более указанного процента цены. Списание идёт от самых старых бонусов; при отмене записи бонусы возвращаются клиенту.</p>
     <div class="sec-h">Тихие часы</div>
     <div class="two">
       <div class="fld"><label>С</label><input type="time" id="set-quiet-start" step="900"></div>
@@ -638,6 +638,7 @@ if(state.settings.bonusOn==null)state.settings.bonusOn=true;
 if(state.settings.bonusRate==null)state.settings.bonusRate=5;
 if(state.settings.bonusExpireDays==null)state.settings.bonusExpireDays=182;
 if(state.settings.bonusMaxPct==null)state.settings.bonusMaxPct=30;
+if(state.settings.bonusRateBig==null)state.settings.bonusRateBig=15;
 if(state.settings.quietStart==null)state.settings.quietStart='';
 if(state.settings.quietEnd==null)state.settings.quietEnd='';
 if(state.settings.quietPct==null)state.settings.quietPct=0;
@@ -1031,12 +1032,25 @@ function updateBonusField(){
   if(cid&&cid!=='new'){
     bal=bonusState(cid,editing.appt?editing.appt.id:null).bal;
     var st=document.getElementById('a-status').value;
-    if(st==='done'&&p>0)bal+=Math.floor(p*(+state.settings.bonusRate||0)/100);
+    if(st==='done'&&p>0)bal+=Math.floor(p*doneVisitRate(cid)/100);
     else if(editing.appt&&editing.appt.status==='done')bal+=editing.appt.bonusEarned||0;
   }
   if(bal<0)bal=0;
   var cap=Math.floor(p*(+state.settings.bonusMaxPct||30)/100);
   document.getElementById('a-bonus-lbl').textContent='Списать бонусов · доступно '+fmtMoney(bal)+(cap>0?' · максимум '+fmtMoney(cap)+' за визит':'');
+}
+var LOYAL_EVERY=8; /* каждый N-й выполненный визит — повышенный процент */
+function doneVisitRate(cid){
+  var s=state.settings;
+  if(!s.bonusOn)return 0;
+  var rate=+s.bonusRate||0;
+  var prior=0;
+  if(cid){
+    prior=state.appointments.filter(function(x){return x.clientId===cid&&x.status==='done'&&(!editing.appt||x.id!==editing.appt.id);}).length;
+  }
+  var big=(s.bonusRateBig==null)?15:(+s.bonusRateBig||0);
+  if(rate&&big&&((prior+1)%LOYAL_EVERY)===0)rate=big;
+  return rate;
 }
 var quietApplied=false;
 function quietInfo(){
@@ -1096,7 +1110,7 @@ document.getElementById('a-save').onclick=function(){
   var bal=bonusState(clientId,editing.appt?editing.appt.id:null).bal;
   var earned=0;
   if(status==='done'){
-    if(state.settings.bonusOn&&price>0)earned=Math.floor(price*(+state.settings.bonusRate||0)/100);
+    if(state.settings.bonusOn&&price>0)earned=Math.floor(price*doneVisitRate(clientId)/100);
     else if(editing.appt&&editing.appt.status==='done')earned=editing.appt.bonusEarned||0;
   }
   if(bonusSpent>0&&bonusSpent>bal+earned){alert('У клиента доступно только '+fmtMoney(Math.max(bal,0))+' бонусов');return;}
@@ -1495,6 +1509,7 @@ function renderSettings(){
   document.getElementById('set-pause').value=String(state.settings.pause||0);
   document.getElementById('set-bonus-on').value=state.settings.bonusOn?'1':'0';
   document.getElementById('set-bonus-rate').value=String(state.settings.bonusRate||0);
+  document.getElementById('set-bonus-rate-big').value=String(state.settings.bonusRateBig==null?15:state.settings.bonusRateBig);
   document.getElementById('set-bonus-expire').value=String(state.settings.bonusExpireDays||0);
   document.getElementById('set-bonus-maxpct').value=String(state.settings.bonusMaxPct||0);
   document.getElementById('set-quiet-start').value=state.settings.quietStart||'';
@@ -1519,6 +1534,7 @@ document.getElementById('hours-body').addEventListener('change',function(e){
 document.getElementById('set-pause').addEventListener('change',function(){state.settings.pause=+this.value;save();});
 document.getElementById('set-bonus-on').addEventListener('change',function(){state.settings.bonusOn=this.value==='1';save();});
 document.getElementById('set-bonus-rate').addEventListener('change',function(){var v=+this.value||0;state.settings.bonusRate=Math.max(0,Math.min(30,v));this.value=String(state.settings.bonusRate);save();});
+document.getElementById('set-bonus-rate-big').addEventListener('change',function(){var v=+this.value||0;state.settings.bonusRateBig=Math.max(0,Math.min(100,v));this.value=String(state.settings.bonusRateBig);save();});
 document.getElementById('set-bonus-expire').addEventListener('change',function(){var v=+this.value||0;state.settings.bonusExpireDays=Math.max(0,Math.min(3650,v));this.value=String(state.settings.bonusExpireDays);save();});
 document.getElementById('set-bonus-maxpct').addEventListener('change',function(){var v=+this.value||0;state.settings.bonusMaxPct=Math.max(0,Math.min(100,v));this.value=String(state.settings.bonusMaxPct);save();});
 document.getElementById('set-quiet-start').addEventListener('change',function(){state.settings.quietStart=this.value||'';save();});

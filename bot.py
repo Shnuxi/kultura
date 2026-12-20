@@ -504,8 +504,11 @@ async def show_summary(chat):
     rate = int(st.get('bonusRate') or 0) if st.get('bonusOn') else 0
     if rate > 0 and price > 0:
         exp2 = int(st.get('bonusExpireDays') or 0)
+        _b = st.get('bonusRateBig')
+        _b = 15 if _b is None else int(_b or 0)
         lines.append('✨ Вернётся бонусами: %s (+%d%%)' % (bc.fmt_money(price * rate // 100), rate)
-                     + (', сгорают через %s' % exp_human(exp2) if exp2 > 0 else ''))
+                     + (', сгорают через %s' % exp_human(exp2) if exp2 > 0 else '')
+                     + (_b > rate and (', каждый 8-й визит — +%d%%' % _b) or ''))
     lines.append('👤 %s' % (cl.get('name') if cl else p.get('name', '')))
     lines.append('📞 %s' % (cl.get('phone') if cl else p.get('phone', '')))
     rows = [
@@ -1149,9 +1152,16 @@ def bonus_rules_text(client_id=None):
     rate = int(s.get('bonusRate') or 0)
     pct = bonus_max_pct()
     exp = int(s.get('bonusExpireDays') or 0)
+    big = None
+    if 'bonusRateBig' in s:
+        big = int(s.get('bonusRateBig') or 0)
+    else:
+        big = 15
     lines = ['🎁 Бонусная программа студии «Культура»', '',
-             '• За каждый выполненный визит возвращается %d%% от стоимости услуги бонусами.' % rate,
-             '• Бонусами можно оплатить до %d%% стоимости следующего визита.' % pct]
+             '• За каждый выполненный визит возвращается %d%% от стоимости услуги бонусами.' % rate]
+    if rate > 0 and big and big != rate:
+        lines.append('• Каждый 8-й выполненный визит — повышенный кешбэк %d%%.' % big)
+    lines.append('• Бонусами можно оплатить до %d%% стоимости следующего визита.' % pct)
     if exp > 0:
         lines.append('• Бонусы действуют %s с даты визита, затем сгорают. Гасятся старейшие первыми.' % exp_human(exp))
     else:

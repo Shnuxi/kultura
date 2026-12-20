@@ -119,6 +119,17 @@ h1{font-size:20px;margin:4px 0 12px;font-weight:700;letter-spacing:-.2px}
 .scard .meta{margin-top:5px;font-size:12px;color:var(--muted);display:flex;gap:10px;align-items:baseline}
 .scard .price{font-size:15px;font-weight:700;color:var(--text)}
 
+/* ---------- карта лояльности (штампы) ---------- */
+.loyal{background:linear-gradient(135deg,#c9a44e,#a4802a);border-radius:18px;padding:16px;color:#221a08;margin:8px 0 4px;box-shadow:var(--shadow)}
+.loyal .lp{font-family:Georgia,'Times New Roman',serif;font-size:15px;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
+.loyal .lt{font-size:11px;opacity:.85;margin-top:3px}
+.loyal .ln{font-size:24px;font-weight:700}
+.loyal .ln small{font-size:11px;font-weight:500;opacity:.8;display:block}
+.stamps{display:flex;gap:7px;margin-top:14px}
+.stamp{width:26px;height:26px;border-radius:50%;border:1.5px solid rgba(34,26,8,.55)}
+.stamp.on{background:#221a08;border-color:#221a08;box-shadow:inset 0 0 0 2px rgba(233,205,138,.85)}
+.loyal .ls{margin-top:10px;font-size:12.5px;font-weight:600}
+
 /* ---------- нижнее меню (4 вкладки) ---------- */
 nav button b{display:flex;align-items:center;justify-content:center;margin-bottom:2px;font-size:11px;font-weight:400}
 nav button b svg{width:22px;height:22px;display:block}
@@ -147,6 +158,8 @@ body.dark nav button.on{color:var(--accent)}
 const SB_URL = 'https://seoysybwquzquszafemm.supabase.co';
 const SB_KEY = 'sb_publishable_udJ3Xv0qWUWi0p02E_OGiQ_ImVSq6aP';
 const PROGRAM_NAME = 'KULTURA CLUB'; // название программы лояльности (придумано, меняется одной строкой)
+const STUDIO_ADDRESS = 'Москва, Сущёвская улица, 21'; // адрес для «Проложить маршрут»
+const LOYAL_STEPS = 8; // штампов на карте лояльности: каждый N-й визит — подарок
 function rawHashData() {
   const m = (location.hash || '').match(/tgWebAppData=([^&]+)/);
   if (!m) return '';
@@ -601,18 +614,47 @@ function renderConfirmed(res) {
   APP.innerHTML = h + '</div>';
 }
 
+function plural(n, forms) {
+  const m10 = n % 10, m100 = n % 100;
+  return forms[(m10 === 1 && m100 !== 11) ? 0 : (m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20)) ? 1 : 2];
+}
+
+function renderLoyalty() {
+  const done = ST.appts.filter(function (a) { return a.status === 'done'; }).length;
+  const filled = done % LOYAL_STEPS;
+  const baseRate = (ST.settings && +ST.settings.bonusRate) || 0;
+  const bigRaw = ST.settings ? ST.settings.bonusRateBig : undefined;
+  const big = (bigRaw == null) ? 15 : (+bigRaw || 0);
+  const showBig = baseRate > 0 && big > baseRate;
+  let status;
+  if (showBig && done > 0 && filled === 0) {
+    status = '✨ Повышенный кешбэк ' + big + '% за прошлый визит начислен — цикл пошёл заново';
+  } else if (showBig) {
+    status = 'До кешбэка ' + big + '%: ещё ' + (LOYAL_STEPS - filled) + ' ' + plural(LOYAL_STEPS - filled, ['визит', 'визита', 'визитов']);
+  } else {
+    status = baseRate > 0 ? 'За каждый визит возвращается ' + baseRate + '% бонусами' : 'Программа лояльности';
+  }
+  let h = '<div class="loyal"><div class="row" style="align-items:flex-start"><div><div class="lp">' + esc(PROGRAM_NAME) + '</div>' +
+    '<div class="lt">' + (showBig ? ('каждый ' + LOYAL_STEPS + '-й визит — кешбэк ' + big + '%') : (baseRate > 0 ? 'кешбэк ' + baseRate + '% за каждый визит' : 'программа лояльности')) + '</div></div>' +
+    '<div class="ln" style="text-align:right">' + done + '<small>визитов' + (filled ? ', ' + filled + ' в цикле' : '') + '</small></div></div>' +
+    '<div class="stamps" aria-label="штампы лояльности">';
+  for (let i = 0; i < LOYAL_STEPS; i++) h += '<span class="stamp' + (i < filled ? ' on' : '') + '"></span>';
+  h += '</div><div class="ls">' + status + '</div></div>';
+  return h;
+}
+
 function renderMine() {
   const today = ST.today;
   const mine = ST.appts.slice().sort(function (A, B) { return (A.date + A.start < B.date + B.start) ? -1 : 1; });
   const future = mine.filter(function (a) { return a.date >= today && (a.status === 'new' || a.status === 'confirmed'); });
   const past = mine.filter(function (a) { return !(a.date >= today && (a.status === 'new' || a.status === 'confirmed')); }).reverse();
-  let h = '<h1>Мои записи</h1>';
+  let h = '<h1>Записи</h1>';
   if (!mine.length) {
-    h += '<div class="empty">Записей пока нет. Нажмите «Запись», чтобы записаться ✨</div>';
+    h += '<div class="empty">Записей пока нет — запишитесь на вкладке «Услуги» ✨</div>' + renderLoyalty();
     APP.innerHTML = h; return;
   }
   if (future.length) {
-    h += '<h2>Ближайшие</h2>';
+    h += '<h2>Предстоящие</h2>';
     for (const a of future) {
       const svc = findSvc(a.serviceId) || {};
       h += '<div class="card"><div class="row"><div>' +
@@ -624,6 +666,7 @@ function renderMine() {
         '<div style="text-align:right"><div class="status st-' + esc(a.status) + '">' + (STATUS_LABELS[a.status] || a.status || '') + '</div>' +
         (a.status === 'new' ? '<button class="btn ghost" style="width:auto;margin:6px 0 0;padding:8px 12px" data-act="confirm-id:' + esc(a.id) + '">✅ Подтвердить</button>' : '') +
         '</div></div>' +
+        '<button class="btn" data-act="route">📍 Проложить маршрут</button>' +
         '<button class="btn ghost btn-danger" style="margin-bottom:0" data-act="ask-cancel:' + esc(a.id) + '">✕ Отменить запись</button>' +
         '<div id="cc-' + esc(a.id) + '" style="display:none;margin-top:8px"><div class="sub">Отменяем ' +
         esc(fmtDay(a.date)) + ', ' + esc(a.start) + '?</div>' +
@@ -631,8 +674,9 @@ function renderMine() {
         '<button class="btn ghost" data-act="no-cancel">↩ Оставить</button></div></div>';
     }
   }
+  h += renderLoyalty();
   if (past.length) {
-    h += '<h2>Прошедшие</h2>';
+    h += '<h2 style="margin-top:14px">Прошлые визиты</h2>';
     for (const a of past.slice(0, 20)) {
       const svc = findSvc(a.serviceId) || {};
       h += '<div class="card" style="opacity:.75"><div class="row"><div><span class="tag">' +
@@ -771,6 +815,12 @@ document.addEventListener('click', function (ev) {
   if (act === 'boot') { boot(); return; }
   if (act === 'home') { TAB = 'home'; FLOW.cat = null; FLOW.svc = null; FLOW.day = null; FLOW.time = null; FLOW.chip = null; FLOW.promo = ''; FLOW.last_id = null; setTab('home'); return; }
   if (act === 'go-serv') { return setTab('serv'); }
+  if (act === 'route') {
+    const url = 'https://yandex.ru/maps/?text=' + encodeURIComponent(STUDIO_ADDRESS);
+    if (tg && typeof tg.openLink === 'function') { try { tg.openLink(url); } catch (e) { window.open(url, '_blank'); } }
+    else window.open(url, '_blank');
+    return;
+  }
   if (act.startsWith('cat:')) { FLOW.cat = act.split(':')[1]; FLOW.chip = FLOW.cat; FLOW.svc = null; FLOW.day = null; FLOW.time = null; if (TAB === 'home') { TAB = 'serv'; syncNav('serv'); } return render(); }
   if (act.startsWith('svc:')) { FLOW.svc = findSvc(act.split(':')[1]); FLOW.cat = (FLOW.svc && FLOW.svc.cat) || FLOW.cat; FLOW.day = null; FLOW.time = null; return render(); }
   if (act.startsWith('chip:')) { FLOW.chip = act.split(':')[1] || null; return render(); }
