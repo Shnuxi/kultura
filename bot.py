@@ -32,8 +32,8 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (BotCommand, BotCommandScopeChat, BufferedInputFile,
                            CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
-                           KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove,
-                           WebAppInfo)
+                           KeyboardButton, MenuButtonWebApp, Message, ReplyKeyboardMarkup,
+                           ReplyKeyboardRemove, WebAppInfo)
 
 import booking_core as bc
 
@@ -662,6 +662,17 @@ START_CAPTION = ('❓ Что умеет этот бот?\n'
                  'Культура — искусство быть собой.')
 
 
+async def send_miniapp_hint(chat_id):
+    # П.2-фикс 20.12: inline-кнопка открывает мини-апп с initData (в отличие от клавиатурной).
+    try:
+        await bot.send_message(chat_id, '🌐 Быстрая запись — в мини-аппе (кнопка ниже).\nОн же всегда доступен по кнопке «🌐 Запись» рядом с полем ввода.',
+                               reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                                   [InlineKeyboardButton(text='🌐 Запись в мини-аппе',
+                                                         web_app=WebAppInfo(url=MINIAPP_URL))]]))
+    except Exception as e:
+        log.warning('не удалось отправить подсказку мини-аппа: %s', e)
+
+
 @dp.message(CommandStart())
 async def cmd_start(m: Message, state: FSMContext):
     await state.clear()
@@ -671,12 +682,14 @@ async def cmd_start(m: Message, state: FSMContext):
         try:
             await bot.send_photo(m.chat.id, BufferedInputFile(pb, 'culture.jpg'),
                                  caption=START_CAPTION, reply_markup=main_menu())
+            await send_miniapp_hint(m.chat.id)
             return
         except Exception as e:
             log.warning('не удалось отправить фото шапки: %s', e)
     await m.answer('Здравствуйте! ✨ Бот онлайн-записи «КУЛЬТУРА by Alexandrova».\n\n'
                    'Выберите услугу, день и время — всё займёт пару тапов.',
                    reply_markup=main_menu())
+    await send_miniapp_hint(m.chat.id)
 
 
 @dp.message(Command('id'))
@@ -3570,6 +3583,14 @@ async def setup_commands():
             await bot.set_my_commands(admin, scope=BotCommandScopeChat(chat_id=SUPPORT_CHAT_ID))
     except Exception as e:
         log.warning('не удалось установить меню команд: %s', e)
+    # П.2-фикс 20.12: меню-кнопка бота (кнопка «☰» рядом с полем ввода) открывает
+    # мини-апп с initData. Клавиатурные web_app кнопки initData НЕ передают.
+    try:
+        await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(
+            text='🌐 Запись', web_app=WebAppInfo(url=MINIAPP_URL)))
+        log.info('меню-кнопка бота установлена на мини-апп')
+    except Exception as e:
+        log.warning('не удалось установить меню-кнопку: %s', e)
 
 
 async def main():
