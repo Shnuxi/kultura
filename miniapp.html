@@ -130,6 +130,29 @@ h1{font-size:20px;margin:4px 0 12px;font-weight:700;letter-spacing:-.2px}
 .stamp.on{background:#221a08;border-color:#221a08;box-shadow:inset 0 0 0 2px rgba(233,205,138,.85)}
 .loyal .ls{margin-top:10px;font-size:12.5px;font-weight:600}
 
+/* ---------- профиль ---------- */
+.p-head{display:flex;gap:14px;align-items:center}
+.p-ava{width:64px;height:64px;border-radius:50%;flex:none;background:linear-gradient(135deg,var(--accent),var(--accent-deep));color:#fff;display:flex;align-items:center;justify-content:center;font-size:26px;font-weight:700}
+.p-who b{display:block;font-size:16px}
+.p-who .tag{margin-top:4px}
+.stats2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.stats2 .card{margin:0}
+.menu{margin-top:4px;padding:0;overflow:hidden}
+.mrow{display:flex;align-items:center;gap:12px;padding:12px 14px;border-bottom:1px solid var(--border);cursor:pointer}
+.mrow:last-child{border-bottom:none}
+.mrow:active{background:var(--accent-soft)}
+.mrow .ic{width:32px;height:32px;border-radius:10px;flex:none;background:var(--accent-soft);display:flex;align-items:center;justify-content:center;font-size:16px}
+.mrow .lb{flex:1}
+.mrow .chev{color:var(--muted)}
+.hrow{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border)}
+.hrow:last-child{border-bottom:none}
+.hrow b{font-weight:600}
+.theme-opt{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;border-bottom:1px solid var(--border);cursor:pointer}
+.theme-opt:last-child{border-bottom:none}
+.theme-opt:active{background:var(--accent-soft)}
+.theme-opt .dot{width:18px;height:18px;border-radius:50%;border:2px solid var(--border);flex:none}
+.theme-opt.on .dot{background:var(--accent);border-color:var(--accent-deep)}
+
 /* ---------- нижнее меню (4 вкладки) ---------- */
 nav button b{display:flex;align-items:center;justify-content:center;margin-bottom:2px;font-size:11px;font-weight:400}
 nav button b svg{width:22px;height:22px;display:block}
@@ -158,6 +181,7 @@ body.dark nav button.on{color:var(--accent)}
 const SB_URL = 'https://seoysybwquzquszafemm.supabase.co';
 const SB_KEY = 'sb_publishable_udJ3Xv0qWUWi0p02E_OGiQ_ImVSq6aP';
 const PROGRAM_NAME = 'KULTURA CLUB'; // название программы лояльности (придумано, меняется одной строкой)
+const BOT_USERNAME = 'kultura_beauty_byalexandrova_bot'; // для ссылок «Открыть чат с ботом»
 const STUDIO_ADDRESS = 'Москва, Сущёвская улица, 21'; // адрес для «Проложить маршрут»
 const LOYAL_STEPS = 8; // штампов на карте лояльности: каждый N-й визит — подарок
 function rawHashData() {
@@ -172,12 +196,25 @@ window.__INIT_SRC = (tg && tg.initData) ? 'tg-скрипт' : (INIT ? 'из сс
 const APP = document.getElementById('app');
 const BRAND = document.getElementById('brand');
 // тема: сначала Telegram, затем системная
-(function () {
-  let dark = false;
-  try { dark = (tg && tg.colorScheme === 'dark') || window.matchMedia('(prefers-color-scheme: dark)').matches; } catch (e) {}
-  if (dark) document.body.classList.add('dark');
-  if (tg) { try { tg.setHeaderColor(dark ? '#141210' : '#f6f1e8'); tg.setBackgroundColor(dark ? '#141210' : '#f6f1e8'); } catch (e) {} }
-})();
+const THEME_BG = { light: '#f6f1e8', dark: '#141210' };
+function themePref() {
+  try { return localStorage.getItem('ku_theme') || 'auto'; } catch (e) { return 'auto'; }
+}
+function applyTheme() {
+  const mode = themePref();
+  let dark;
+  if (mode === 'dark' || mode === 'light') dark = (mode === 'dark');
+  else { try { dark = (tg && tg.colorScheme === 'dark') || window.matchMedia('(prefers-color-scheme: dark)').matches; } catch (e) { dark = false; } }
+  document.body.classList.toggle('dark', !!dark);
+  const bg = THEME_BG[dark ? 'dark' : 'light'];
+  if (tg) { try { tg.setHeaderColor(bg); tg.setBackgroundColor(bg); } catch (e) {} }
+}
+applyTheme();
+function setThemePref(mode) {
+  try { localStorage.setItem('ku_theme', mode); } catch (e) {}
+  applyTheme();
+  if (TAB === 'prof' && PROF_VIEW === 'theme') render();
+}
 
 // ---------- мелкие помощники ----------
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -326,8 +363,9 @@ function bonusRulesText() {
 // ---------- состояние ----------
 let ST = { today: isoD(new Date()), now_min: 0, client: null, services: [], settings: {}, appts: [] };
 let TAB = 'home';
-const FLOW = { cat: null, svc: null, day: null, time: null, chip: null, promo: '', promo_pct: 0, last_id: null };
+const FLOW = { cat: null, svc: null, day: null, time: null, chip: null, promo: '', promo_pct: 0, last_id: null, logoutAsk: false };
 let LAST_BS = null;
+let PROF_VIEW = null; // подпросмотр внутри «Профиль»: data/notify/studio/theme
 
 function findSvc(id) { return ST.services.find(function (s) { return s.id === id; }) || null; }
 function myClient() { return ST.client; }
@@ -372,7 +410,7 @@ async function boot() {
 }
 
 // ---------- рендер ----------
-function setTab(tab) { TAB = tab; syncNav(tab); render(); }
+function setTab(tab) { if (tab === 'prof') PROF_VIEW = null; TAB = tab; syncNav(tab); render(); }
 
 function syncNav(tab) { document.querySelectorAll('nav button').forEach(function (b) { b.classList.toggle('on', b.dataset.nav === tab); }); }
 
@@ -387,7 +425,13 @@ function render() {
   }
   if (BRAND) BRAND.innerHTML = brandHtml();
   if (TAB === 'mine') return renderMine();
-  if (TAB === 'prof') return renderProfile();
+  if (TAB === 'prof') {
+    if (PROF_VIEW === 'data') return renderPData();
+    if (PROF_VIEW === 'notify') return renderPNotify();
+    if (PROF_VIEW === 'studio') return renderPStudio();
+    if (PROF_VIEW === 'theme') return renderPTheme();
+    return renderProfile();
+  }
   if (TAB === 'home' && !FLOW.svc) return renderHome();
   if (FLOW.svc && FLOW.day && FLOW.time) return renderSummary();
   if (FLOW.svc && FLOW.day) return renderSlots();
@@ -692,22 +736,101 @@ function renderMine() {
   APP.innerHTML = h;
 }
 
+function mrow(act, ic, label) {
+  return '<div class="mrow" data-act="' + act + '"><div class="ic">' + ic + '</div><div class="lb">' + esc(label) + '</div><div class="chev">›</div></div>';
+}
+function openBot() {
+  const url = 'https://t.me/' + BOT_USERNAME;
+  if (tg && typeof tg.openTelegramLink === 'function') { try { tg.openTelegramLink(url); return; } catch (e) {} }
+  window.open(url, '_blank');
+}
 function renderProfile() {
   const cl = myClient();
   let h = '<h1>Профиль</h1>';
-  h += '<div class="card">' +
+  if (!cl) {
+    h += '<div class="card"><b>Профиль ещё не заведён</b><div class="sub">Он появится после вашей первой записи — по номеру телефона. При записи укажите имя и телефон.</div></div>' +
+      '<button class="btn" data-act="go-serv">Записаться онлайн</button>';
+  } else {
+    const bs = bonusState(ST.appts, ST.settings, cl);
+    const doneCount = ST.appts.filter(function (a) { return a.clientId === cl.id && a.status === 'done'; }).length;
+    const rate = (ST.settings && ST.settings.bonusOn) ? (ST.settings.bonusRate || 0) : 0;
+    const bigRaw = ST.settings ? ST.settings.bonusRateBig : undefined;
+    const big = (bigRaw == null) ? 15 : (+bigRaw || 0);
+    const showBig = rate > 0 && big > rate;
+    const initial = ((cl.name || 'К').trim().charAt(0) || 'К').toUpperCase();
+    h += '<div class="card p-head"><div class="p-ava">' + esc(initial) + '</div>' +
+      '<div class="p-who"><b>' + esc(cl.name || 'Без имени') + '</b>' +
+      (cl.phone ? '<div class="sub">' + esc(cl.phone) + '</div>' : '') +
+      '<div class="tag">' + esc(PROGRAM_NAME) +
+      (showBig ? ' · кешбэк ' + rate + '% · каждый 8-й — ' + big + '%' : (rate > 0 ? ' · кешбэк ' + rate + '%' : '')) +
+      '</div></div></div>';
+    h += '<div class="stats2">' +
+      '<div class="card"><div class="sub">Накоплено</div><b>' + fmtMoney(bs.bal) + '</b>' +
+      (bs.exp_sum && bs.exp_date ? '<div class="sub">Сгорит ' + fmtMoney(bs.exp_sum) + ' до ' + esc(fmtDay(bs.exp_date)) + '</div>' : '') +
+      '</div>' +
+      '<div class="card"><div class="sub">Визитов</div><b>' + doneCount + '</b>' +
+      (showBig ? '<div class="sub">каждый 8-й — ' + big + '%</div>' : '') +
+      '</div></div>';
+  }
+  h += '<div class="card menu">';
+  h += mrow('p-data', '👤', 'Личные данные');
+  h += mrow('p-history', '🗓', 'История посещений');
+  h += mrow('rules', '🎁', 'Программа лояльности');
+  h += mrow('p-notify', '🔔', 'Уведомления');
+  h += mrow('p-studio', '📍', 'О студии & Контакты');
+  h += mrow('p-theme', '🌓', 'Язык & Оформление');
+  h += mrow('p-support', '💬', 'Поддержка');
+  h += '</div>';
+  if (FLOW.logoutAsk) {
+    h += '<div class="card"><b>Выйти из аккаунта?</b><div class="sub">Вход идёт через Telegram, своей сессии нет. После выхода мини-приложение закроется — открыть снова можно кнопкой бота.</div>' +
+      '<div style="display:flex;gap:8px"><button class="btn btn-danger" data-act="p-logout-yes">Да, выйти</button>' +
+      '<button class="btn ghost" data-act="p-logout">Оставиться</button></div></div>';
+  } else {
+    h += '<button class="btn ghost btn-danger" data-act="p-logout" style="margin-top:12px">Выйти из аккаунта</button>';
+  }
+  APP.innerHTML = h;
+}
+function renderPData() {
+  const cl = myClient();
+  APP.innerHTML = '<div class="crumb">' + backBtn('prof') + '<span>Личные данные</span></div>' +
+    '<div class="card">' +
     '<label class="field"><span>Имя</span><input id="p-name" value="' + esc(cl ? cl.name : '') + '"></label>' +
     '<label class="field"><span>Телефон</span><input id="p-phone" inputmode="tel" value="' + esc(cl ? cl.phone : '') + '"></label>' +
     '<label class="field"><span>День рождения (для скидки в окне ±3 дня)</span><input id="p-bday" type="date" value="' + esc(cl ? cl.bday : '') + '"></label>' +
-    '<button class="btn" data-act="profile-save">Сохранить</button></div>';
-  if (cl) {
-    const bs = bonusState(ST.appts, ST.settings, cl);
-    let b = '🎁 <b>Бонусы: ' + fmtMoney(bs.bal) + '</b>';
-    if (bs.exp_sum && bs.exp_date) b += '<div class="sub">Сгорит ' + fmtMoney(bs.exp_sum) + ' до ' + esc(fmtDay(bs.exp_date)) + '</div>';
-    h += '<div class="card"><div class="row"><div>' + b + '</div><div>✨</div></div>' +
-      '<button class="btn ghost" data-act="rules">Правила бонусной программы</button></div>';
+    '<button class="btn" data-act="profile-save">Сохранить</button>' +
+    '<div class="sub">Данные видите только вы и студия.</div></div>';
+}
+function renderPNotify() {
+  APP.innerHTML = '<div class="crumb">' + backBtn('prof') + '<span>Уведомления</span></div>' +
+    '<div class="card"><b>Напоминания приходят в чат с ботом</b>' +
+    '<div class="sub">О записях, статусах и бонусах бот пишет вам в Telegram — отдельные уведомления не нужны, всё уже в чате.</div>' +
+    '<button class="btn" data-act="open-bot">💬 Открыть чат с ботом</button></div>';
+}
+function renderPStudio() {
+  const days = (ST.settings && ST.settings.days) || [];
+  let rows = '';
+  for (let i = 0; i < days.length && i < 7; i++) {
+    if (!days[i] || !days[i].on) continue;
+    rows += '<div class="hrow"><span>' + WD[i] + '</span><b>' + esc(String(days[i].start || '').slice(0, 5)) + '–' + esc(String(days[i].end || '').slice(0, 5)) + '</b></div>';
   }
-  h += '<div class="sub" style="text-align:center;padding:8px">Культура by Alexandrova</div>';
+  APP.innerHTML = '<div class="crumb">' + backBtn('prof') + '<span>О студии</span></div>' +
+    '<div class="card"><b>КУЛЬТУРА · brow &amp; lash studio</b><div class="sub">' + esc(STUDIO_ADDRESS) + '</div>' +
+    '<button class="btn" data-act="route">📍 Проложить маршрут</button></div>' +
+    (rows ? '<div class="card"><b>Часы работы</b>' + rows + '</div>' : '') +
+    '<div class="card"><b>Связаться</b><div class="sub">Быстрее всего — написать в чат бота: сообщение увидит мастер.</div><button class="btn ghost" data-act="open-bot">💬 Открыть чат с ботом</button></div>';
+}
+function renderPTheme() {
+  const cur = themePref();
+  const opts = [
+    ['auto', 'Как в Telegram', 'Светлая или тёмная — вслед за темой Telegram'],
+    ['light', 'Светлая', 'Айвори и крем, как на витрине студии'],
+    ['dark', 'Тёмная', 'Тёмный фон с золотыми акцентами']];
+  let h = '<div class="crumb">' + backBtn('prof') + '<span>Оформление</span></div><div class="card menu">';
+  for (const o of opts) {
+    h += '<div class="theme-opt' + (cur === o[0] ? ' on' : '') + '" data-act="theme:' + o[0] + '">' +
+      '<div class="lb"><b>' + o[1] + '</b><div class="sub">' + o[2] + '</div></div><span class="dot"></span></div>';
+  }
+  h += '</div><div class="card"><b>Язык</b><div class="hrow"><span>Язык приложения</span><b>Русский</b></div></div>';
   APP.innerHTML = h;
 }
 
@@ -830,7 +953,22 @@ document.addEventListener('click', function (ev) {
   if (act.startsWith('day:')) { FLOW.day = act.split(':')[1]; return render(); }
   if (act === 'times') { FLOW.time = null; return render(); }
   if (act.startsWith('time:')) { FLOW.time = act.split(':')[1]; return render(); }
-  if (act === 'prof') { return setTab('prof'); }
+  if (act === 'prof') { PROF_VIEW = null; return setTab('prof'); }
+  if (act === 'p-data') { PROF_VIEW = 'data'; render(); return; }
+  if (act === 'p-history') { PROF_VIEW = null; setTab('mine'); return; }
+  if (act === 'p-notify') { PROF_VIEW = 'notify'; render(); return; }
+  if (act === 'p-studio') { PROF_VIEW = 'studio'; render(); return; }
+  if (act === 'p-theme') { PROF_VIEW = 'theme'; render(); return; }
+  if (act === 'p-support') { openBot(); return; }
+  if (act === 'open-bot') { openBot(); return; }
+  if (act === 'p-logout') { FLOW.logoutAsk = !FLOW.logoutAsk; render(); return; }
+  if (act === 'p-logout-yes') {
+    FLOW.logoutAsk = false;
+    try { if (tg && typeof tg.close === 'function') { tg.close(); return; } } catch (e) {}
+    toast('Откройте мини-приложение заново из меню бота.');
+    return;
+  }
+  if (act.startsWith('theme:')) { setThemePref(act.split(':')[1]); return; }
   if (act === 'promo-apply') { FLOW.promo = ((document.getElementById('f-promo') || {}).value || '').trim(); return render(); }
   if (act === 'go') { actBook(FLOW.day, FLOW.time); return; }
   if (act === 'confirm' || act.startsWith('confirm-id:')) {
