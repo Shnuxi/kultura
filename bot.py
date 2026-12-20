@@ -504,11 +504,8 @@ async def show_summary(chat):
     rate = int(st.get('bonusRate') or 0) if st.get('bonusOn') else 0
     if rate > 0 and price > 0:
         exp2 = int(st.get('bonusExpireDays') or 0)
-        _b = st.get('bonusRateBig')
-        _b = 15 if _b is None else int(_b or 0)
         lines.append('✨ Вернётся бонусами: %s (+%d%%)' % (bc.fmt_money(price * rate // 100), rate)
-                     + (', сгорают через %s' % exp_human(exp2) if exp2 > 0 else '')
-                     + (_b > rate and (', каждый 8-й визит — +%d%%' % _b) or ''))
+                     + (', сгорают через %s' % exp_human(exp2) if exp2 > 0 else ''))
     lines.append('👤 %s' % (cl.get('name') if cl else p.get('name', '')))
     lines.append('📞 %s' % (cl.get('phone') if cl else p.get('phone', '')))
     rows = [
@@ -1152,16 +1149,9 @@ def bonus_rules_text(client_id=None):
     rate = int(s.get('bonusRate') or 0)
     pct = bonus_max_pct()
     exp = int(s.get('bonusExpireDays') or 0)
-    big = None
-    if 'bonusRateBig' in s:
-        big = int(s.get('bonusRateBig') or 0)
-    else:
-        big = 15
     lines = ['🎁 Бонусная программа студии «Культура»', '',
-             '• За каждый выполненный визит возвращается %d%% от стоимости услуги бонусами.' % rate]
-    if rate > 0 and big and big != rate:
-        lines.append('• Каждый 8-й выполненный визит — повышенный кешбэк %d%%.' % big)
-    lines.append('• Бонусами можно оплатить до %d%% стоимости следующего визита.' % pct)
+             '• За каждый выполненный визит возвращается %d%% от стоимости услуги бонусами.' % rate,
+             '• Бонусами можно оплатить до %d%% стоимости следующего визита.' % pct]
     if exp > 0:
         lines.append('• Бонусы действуют %s с даты визита, затем сгорают. Гасятся старейшие первыми.' % exp_human(exp))
     else:
@@ -3191,6 +3181,76 @@ async def watch_pass(first=False):
                 await pay_review_request(a)
 
 
+
+# ---------------- авто-выполнение визитов (лояльность) ----------------
+
+AUTO_DONE_DELAY_MIN = 120  # через сколько минут после конца визита помечать «выполнен»
+LOYAL_EVERY = 8            # каждый N-й выполненный визит — повышенный процент (как в панели)
+
+async def auto_done_pass():
+    """Визиты, время которых прошло, автоматически помечаются «выполнен»,
+    и клиенту начисляются бонусы (базовый % или повышенный на каждый 8-й визит).
+    Датировано концом визита; за 2 часа после конца мастер ещё успеет
+    отметить неявку в панели — тогда статус не меняется."""
+    await refresh()
+    now_dt = datetime.now(bc.MOSCOW)
+    now_d = bc.now_ds()
+    st = STATE.get('settings') or {}
+    bonus_on = bool(st.get('bonusOn'))
+    rate_base = int(st.get('bonusRate') or 0) if bonus_on else 0
+    _b = st.get('bonusRateBig')
+    rate_big = 15 if _b is None else int(_b or 0)
+    changed = 0
+    appts = sorted([a for a in STATE.get('appointments') or [] if a.get('status') in ('new', 'confirmed')],
+                   key=lambda x: ((x.get('date') or ''), (x.get('start') or '')))
+    for a in appts:
+        aid = a.get('id')
+        if not aid:
+            continue
+        ds = a.get('date') or ''
+        if not ds or ds > now_d:
+            continue
+        end_dt = None
+        try:
+            end_dt = datetime.strptime(ds + ' ' + (a.get('start') or '00:00'), '%Y-%m-%d %H:%M') \
+                     + timedelta(minutes=int(a.get('dur') or 0))
+        except Exception:
+            pass
+        if end_dt and now_dt < end_dt + timedelta(minutes=AUTO_DONE_DELAY_MIN):
+            continue  # визит ещё «свежий» — мастеру оставляем шанс отметить неявку
+        cid = a.get('clientId') or ''
+        price = int(a.get('price') or 0)
+        if bonus_on and cid and price > 0:
+            prior = sum(1 for x in STATE.get('appointments') or []
+                        if x.get('clientId') == cid and x.get('status') == 'done' and x.get('id') != aid)
+            rate = rate_base
+            if rate and rate_big and ((prior + 1) % LOYAL_EVERY) == 0:
+                rate = rate_big
+            a['bonusEarned'] = price * rate // 100
+        else:
+            a['bonusEarned'] = 0
+        a['status'] = 'done'
+        KNOWN_STATUS[aid] = 'done'
+        try:
+            await sb_upsert_one('appointments', a)
+            changed += 1
+        except Exception as e:
+            a['status'] = 'confirmed'
+            KNOWN_STATUS[aid] = 'confirmed'
+            log.warning('auto-done не сохранён (%s): %s', aid, e)
+    if changed:
+        log.info('auto-done: %d визитов отмечено выполненными', changed)
+
+
+async def auto_done_loop():
+    while True:
+        try:
+            await auto_done_pass()
+        except Exception as e:
+            log.warning('auto-done: %s', e)
+        await asyncio.sleep(300)
+
+
 async def appts_watch_loop():
     # Первый проход: о будущих записях без отметки notified сообщаем — так дозор
     # «догоняет» уведомления, пропущенные пока бот спал, и записи из панели.
@@ -3622,6 +3682,7 @@ async def main():
         'reminders': asyncio.create_task(reminders_loop()),
         'invites': asyncio.create_task(invites_loop()),
         'watch': asyncio.create_task(appts_watch_loop()),
+        'autodone': asyncio.create_task(auto_done_loop()),
         'keepalive': asyncio.create_task(keep_alive_loop()),
         'pingwatch': asyncio.create_task(ping_watch_loop()),
         'selftest': asyncio.create_task(selftest_loop()),

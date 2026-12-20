@@ -675,6 +675,8 @@ function renderMine() {
     }
   }
   h += renderLoyalty();
+  h += '<div class="card"><div class="row"><div><b>Студия</b><div class="sub">' + esc(STUDIO_ADDRESS) + '</div></div></div>' +
+    '<button class="btn" data-act="route">📍 Проложить маршрут</button></div>';
   if (past.length) {
     h += '<h2 style="margin-top:14px">Прошлые визиты</h2>';
     for (const a of past.slice(0, 20)) {
