@@ -85,6 +85,10 @@ hr{border:none;border-top:1px solid var(--border);margin:12px 0}
 .bs{font-size:10px;letter-spacing:.28em;text-transform:uppercase;color:var(--muted);margin-top:3px}
 h1{font-size:20px;margin:4px 0 12px;font-weight:700;letter-spacing:-.2px}
 
+/* ---------- приветствие на Главной ---------- */
+.greet{font-size:13px;color:var(--muted);margin:6px 0 14px;text-align:center}
+.greet b{color:var(--gold-text,var(--accent));font-weight:600}
+
 /* ---------- плитки «Популярные услуги» ---------- */
 .tiles{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .tile{background:var(--card);border:1px solid var(--border);border-radius:16px;overflow:hidden;cursor:pointer;box-shadow:var(--shadow)}
@@ -132,6 +136,7 @@ body.dark nav button.on{color:var(--accent)}
 
 const SB_URL = 'https://seoysybwquzquszafemm.supabase.co';
 const SB_KEY = 'sb_publishable_udJ3Xv0qWUWi0p02E_OGiQ_ImVSq6aP';
+const PROGRAM_NAME = 'KULTURA CLUB'; // название программы лояльности (придумано, меняется одной строкой)
 function rawHashData() {
   const m = (location.hash || '').match(/tgWebAppData=([^&]+)/);
   if (!m) return '';
@@ -413,8 +418,15 @@ function brandHtml() {
 }
 
 function renderHome() {
+  const cl = ST.client;
+  const rate = (ST.settings && ST.settings.bonusOn) ? (ST.settings.bonusRate || 0) : 0;
+  const parts = [];
+  if (PROGRAM_NAME) parts.push('<b>' + esc(PROGRAM_NAME) + '</b>');
+  if (rate > 0) parts.push('<b>' + rate + '% кешбэк</b>');
+  const greet = 'Привет' + (cl && cl.name ? ', ' + esc(cl.name) : '') +
+    (parts.length ? ' · ' + parts.join(' · ') : '');
   const pop = ST.services.slice(0, 4);
-  let h = '';
+  let h = '<div class="greet">' + greet + '</div>';
   if (pop.length) {
     h += '<h2 style="margin-top:10px">Популярные услуги</h2><div class="tiles">';
     for (const s of pop) {
@@ -441,7 +453,7 @@ function renderServList() {
   h += '<div class="chips"><button class="chip' + (!FLOW.chip ? ' on' : '') + '" data-act="chip:">Все</button>';
   for (const c of cats) {
     h += '<button class="chip' + (FLOW.chip === c ? ' on' : '') + '" data-act="chip:' + esc(c) + '">' +
-      (CAT_EMOJI[c] || '✦') + ' ' + esc(CAT_LABELS[c] || 'Разное') + '</button>';
+      (CAT_EMOJI[c] || '✦') + ' ' + esc(CAT_LABELS[c] || (c || 'Разное')) + '</button>';
   }
   h += '</div>';
   const list = ST.services.filter(function (s) { return !FLOW.chip || (s.cat || '') === FLOW.chip; });
