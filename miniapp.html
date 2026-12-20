@@ -362,10 +362,10 @@ function renderServices() {
 function renderDays() {
   const days = workingDays(ST.settings, 14, ST.today);
   if (!days.length) {
-    APP.innerHTML = '<div class="crumb">' + backBtn('svc:' + FLOW.svc) + '</div><div class="empty">На ближайшие 14 дней записи нет — все дни выходные. Загляните позже ✨</div>';
+    APP.innerHTML = '<div class="crumb">' + backBtn('svc:' + FLOW.svc.id) + '</div><div class="empty">На ближайшие 14 дней записи нет — все дни выходные. Загляните позже ✨</div>';
     return;
   }
-  let h = '<div class="crumb">' + backBtn('svc:' + FLOW.svc) + '</div><h1>' + esc(FLOW.svc.name) + '</h1><div class="sub">Выберите день</div><div class="grid">';
+  let h = '<div class="crumb">' + backBtn('svc:' + FLOW.svc.id) + '</div><h1>' + esc(FLOW.svc.name) + '</h1><div class="sub">Выберите день</div><div class="grid">';
   for (const ds of days) {
     const d = new Date(ds + 'T00:00:00');
     h += '<div class="day" data-act="day:' + ds + '"><span>' + WD[dow0(ds)] + '</span><b>' +
@@ -379,7 +379,7 @@ function renderSlots() {
   const slots = slotsForDay(ST.settings, ds, ST.appts, FLOW.svc.dur || 30)
     .filter(function (s) { return ds !== ST.today || toMin(s) > ST.now_min; });
   const br = breaksFor(ST.settings, ds).filter(function (b) { return b[2]; });
-  let h = '<div class="crumb">' + backBtn('day') + '<span>' + esc(fmtDay(ds)) + '</span></div>' +
+  let h = '<div class="crumb">' + backBtn('days') + '<span>' + esc(fmtDay(ds)) + '</span></div>' +
     '<h1>' + esc(FLOW.svc.name) + '</h1><div class="sub">Выберите время</div>';
   for (const b of br) h += '<div class="card" style="padding:10px"><span class="muted">🔇 ' + esc(b[2]) + '</span></div>';
   if (!slots.length) {
@@ -416,7 +416,7 @@ function renderSummary() {
   if (FLOW.promo) line += promoOk[0]
     ? '<br><span class="tag">🎟 промокод ' + esc(FLOW.promo.toUpperCase()) + ', −' + promoPct + '%</span>'
     : '<br><span class="tag" style="color:var(--danger)">🎟 промокод не найден</span>';
-  let h = '<div class="crumb">' + backBtn('time') + '<span>Сводка</span></div><h1>Проверьте детали</h1>' +
+  let h = '<div class="crumb">' + backBtn('times') + '<span>Сводка</span></div><h1>Проверьте детали</h1>' +
     '<div class="card"><b>' + esc(svc.name || '') + '</b>' +
     '<div>📅 ' + esc(fmtDay(FLOW.day)) + ' · ⏰ ' + esc(FLOW.time) + '</div>' +
     '<div style="margin-top:6px">' + line + '</div>';
@@ -650,10 +650,13 @@ document.addEventListener('click', function (ev) {
   if (isBusy()) return;
   if (act === 'boot') { boot(); return; }
   if (act === 'home') { TAB = 'book'; FLOW.cat = null; FLOW.svc = null; FLOW.day = null; FLOW.time = null; FLOW.promo = ''; FLOW.last_id = null; setTab('book'); return; }
-  if (act === 'cat') { FLOW.cat = act.split(':')[1]; return render(); }
-  if (act === 'svc') { FLOW.svc = findSvc(act.split(':')[1]); FLOW.day = null; FLOW.time = null; return render(); }
-  if (act === 'day') { FLOW.day = act.split(':')[1]; return render(); }
-  if (act === 'time') { FLOW.time = act.split(':')[1]; return render(); }
+  if (act.startsWith('cat:')) { FLOW.cat = act.split(':')[1]; return render(); }
+  if (act.startsWith('svc:')) { FLOW.svc = findSvc(act.split(':')[1]); FLOW.day = null; FLOW.time = null; return render(); }
+  if (act === 'days') { FLOW.day = null; FLOW.time = null; return render(); }
+  if (act.startsWith('day:')) { FLOW.day = act.split(':')[1]; return render(); }
+  if (act === 'times') { FLOW.time = null; return render(); }
+  if (act.startsWith('time:')) { FLOW.time = act.split(':')[1]; return render(); }
+  if (act === 'prof') { return setTab('prof'); }
   if (act === 'promo-apply') { FLOW.promo = ((document.getElementById('f-promo') || {}).value || '').trim(); return render(); }
   if (act === 'go') { actBook(FLOW.day, FLOW.time); return; }
   if (act === 'confirm' || act.startsWith('confirm-id:')) {
@@ -661,8 +664,8 @@ document.addEventListener('click', function (ev) {
     if (FLOW.last_id) actConfirm(FLOW.last_id);
     return;
   }
-  if (act === 'ask-cancel') { document.getElementById('cc-' + act.split(':')[1]).style.display = 'block'; return; }
-  if (act === 'cancel') { actCancel(act.split(':')[1]); return; }
+  if (act.startsWith('ask-cancel:')) { document.getElementById('cc-' + act.split(':')[1]).style.display = 'block'; return; }
+  if (act.startsWith('cancel:')) { actCancel(act.split(':')[1]); return; }
   if (act === 'no-cancel') { document.querySelectorAll('[id^=cc-]').forEach(function (el) { el.style.display = 'none'; }); return; }
   if (act === 'spend') { actSpend(parseInt((document.getElementById('f-bonus') || {}).value || 0, 10) || 0); return; }
   if (act === 'spend-all') { actSpend(LAST_BS.max); return; }
