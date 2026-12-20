@@ -362,10 +362,10 @@ function renderServices() {
 function renderDays() {
   const days = workingDays(ST.settings, 14, ST.today);
   if (!days.length) {
-    APP.innerHTML = '<div class="crumb">' + backBtn('svc:' + FLOW.svc.id) + '</div><div class="empty">На ближайшие 14 дней записи нет — все дни выходные. Загляните позже ✨</div>';
+    APP.innerHTML = '<div class="crumb">' + backBtn('cat:' + FLOW.cat) + '</div><div class="empty">На ближайшие 14 дней записи нет — все дни выходные. Загляните позже ✨</div>';
     return;
   }
-  let h = '<div class="crumb">' + backBtn('svc:' + FLOW.svc.id) + '</div><h1>' + esc(FLOW.svc.name) + '</h1><div class="sub">Выберите день</div><div class="grid">';
+  let h = '<div class="crumb">' + backBtn('cat:' + FLOW.cat) + '</div><h1>' + esc(FLOW.svc.name) + '</h1><div class="sub">Выберите день</div><div class="grid">';
   for (const ds of days) {
     const d = new Date(ds + 'T00:00:00');
     h += '<div class="day" data-act="day:' + ds + '"><span>' + WD[dow0(ds)] + '</span><b>' +
@@ -650,7 +650,7 @@ document.addEventListener('click', function (ev) {
   if (isBusy()) return;
   if (act === 'boot') { boot(); return; }
   if (act === 'home') { TAB = 'book'; FLOW.cat = null; FLOW.svc = null; FLOW.day = null; FLOW.time = null; FLOW.promo = ''; FLOW.last_id = null; setTab('book'); return; }
-  if (act.startsWith('cat:')) { FLOW.cat = act.split(':')[1]; return render(); }
+  if (act.startsWith('cat:')) { FLOW.cat = act.split(':')[1]; FLOW.svc = null; FLOW.day = null; FLOW.time = null; return render(); }
   if (act.startsWith('svc:')) { FLOW.svc = findSvc(act.split(':')[1]); FLOW.day = null; FLOW.time = null; return render(); }
   if (act === 'days') { FLOW.day = null; FLOW.time = null; return render(); }
   if (act.startsWith('day:')) { FLOW.day = act.split(':')[1]; return render(); }
