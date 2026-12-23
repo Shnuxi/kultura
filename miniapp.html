@@ -952,7 +952,7 @@ document.addEventListener('click', function (ev) {
   if (act === 'days') { FLOW.day = null; FLOW.time = null; return render(); }
   if (act.startsWith('day:')) { FLOW.day = act.split(':')[1]; return render(); }
   if (act === 'times') { FLOW.time = null; return render(); }
-  if (act.startsWith('time:')) { FLOW.time = act.split(':')[1]; return render(); }
+  if (act.startsWith('time:')) { FLOW.time = act.slice(5); return render(); }
   if (act === 'prof') { PROF_VIEW = null; return setTab('prof'); }
   if (act === 'p-data') { PROF_VIEW = 'data'; render(); return; }
   if (act === 'p-history') { PROF_VIEW = null; setTab('mine'); return; }
