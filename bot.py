@@ -2479,13 +2479,19 @@ async def reminders_loop():
                     continue
                 if a.get('status') not in ('new', 'confirmed') or not a.get('tg'):
                     continue
-                dt = datetime.strptime('%s %s' % (a['date'], a['start']), '%Y-%m-%d %H:%M').replace(tzinfo=bc.MOSCOW)
+                st = (a.get('start') or '').strip()
+                if st and ':' not in st:
+                    st += ':00'  # запись со временем без минут («12») — считаем «12:00»
+                try:
+                    dt = datetime.strptime('%s %s' % (a['date'], st), '%Y-%m-%d %H:%M').replace(tzinfo=bc.MOSCOW)
+                except Exception:
+                    continue  # кривая запись не роняет весь цикл напоминаний
                 mins_left = (dt - now).total_seconds() / 60.0
                 if 0 <= mins_left <= 120:
                     svc = find_service(a.get('serviceId'))
                     try:
                         await bot.send_message(a['tg'], '🔔 Через пару часов — <b>%s</b> (%s). До встречи!'
-                                               % ((svc or {}).get('name') or 'запись', a['start']))
+                                               % ((svc or {}).get('name') or 'запись', st))
                         a['remind2h'] = True
                         await sb_upsert_one('appointments', a)
                         await log_event('bot', 'reminder2h', 'напоминание 2ч: %s %s' % (a.get('date'), a.get('start')))
