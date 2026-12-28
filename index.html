@@ -545,7 +545,7 @@ var SB_URL='https://seoysybwquzquszafemm.supabase.co';
 var SB_KEY='sb_publishable_udJ3Xv0qWUWi0p02E_OGiQ_ImVSq6aP';
 var SB_TABLES=['clients','appointments','services','settings'];
 var SB_SNAP='kultura_sync_stamp';
-var SB_AKEY='kultura_appkey';
+var SB_AKEY='kultura_appkey';var SB_FETCH_TIMEOUT=45000;
 var syncBusy=false;var syncTimer=null;var syncPending=false;
 function lsg(k){try{return localStorage.getItem(k);}catch(e){return null;}}
 function lss(k,v){try{localStorage.setItem(k,v);}catch(e){}}
@@ -555,7 +555,7 @@ function askAppKey(){var k=prompt('Введите секретный код до
 function syncBadge(txt){var el=document.getElementById('sync-badge');if(!el)return;if(txt){el.textContent=txt;el.hidden=false;}else{el.hidden=true;}}
 function snapOf(){var o={},i,j;for(i=0;i<SB_TABLES.length;i++){var t=SB_TABLES[i];o[t]={};if(t==='settings'){o[t].main=hstr(JSON.stringify(state.settings||{}));continue;}var arr=state[t]||[];for(j=0;j<arr.length;j++){var r=arr[j];if(r&&r.id)o[t][String(r.id)]=hstr(JSON.stringify(r));}}return o;}
 function deltaOf(cur,prev){var d={},i,t;for(i=0;i<SB_TABLES.length;i++){t=SB_TABLES[i];d[t]={up:[],del:[]};var c=cur[t]||{},p=(prev&&prev[t])||{},id;for(id in c){if(!(id in p)||p[id]!==c[id])d[t].up.push(id);}for(id in p){if(!(id in c))d[t].del.push(id);}}return d;}
-function sbReq(method,table,qs,body){var h={'apikey':SB_KEY,'Authorization':'Bearer '+SB_KEY,'Content-Type':'application/json','x-kultura-key':appKey()};if(method==='POST')h['Prefer']='resolution=merge-duplicates,return=minimal';return fetch(SB_URL+'/rest/v1/'+table+(qs||''),{method:method,headers:h,body:body?JSON.stringify(body):undefined});}
+function sbReq(method,table,qs,body){var h={'apikey':SB_KEY,'Authorization':'Bearer '+SB_KEY,'Content-Type':'application/json','x-kultura-key':appKey()};if(method==='POST')h['Prefer']='resolution=merge-duplicates,return=minimal';var ctrl=(window.AbortController?new window.AbortController():null);var to=setTimeout(function(){if(ctrl)ctrl.abort();},SB_FETCH_TIMEOUT);var opt={method:method,headers:h,body:body?JSON.stringify(body):undefined};if(ctrl)opt.signal=ctrl.signal;var p=fetch(SB_URL+'/rest/v1/'+table+(qs||''),opt);if(ctrl)p=p.finally(function(){clearTimeout(to);});return p;}
 function pushRows(t,rows){if(!rows.length)return Promise.resolve();return sbReq('POST',t+'?on_conflict=id','',rows).then(function(r){if(!r.ok){if(r.status===401)lss(SB_AKEY,'');throw new Error('push '+t+': '+r.status);}return r;});}
 function delRows(t,ids){var p=Promise.resolve();ids.forEach(function(id){p=p.then(function(){return sbReq('DELETE',t,'?id=eq.'+encodeURIComponent(id)).then(function(r){if(!r.ok&&r.status!==404){if(r.status===401)lss(SB_AKEY,'');throw new Error('del '+t+': '+r.status);}return r;});});});return p;}
 function sbGetAll(){var res={},p=Promise.resolve();SB_TABLES.forEach(function(t){p=p.then(function(){return sbReq('GET',t,'?select=id,data').then(function(r){if(!r.ok){if(r.status===401)lss(SB_AKEY,'');throw new Error('get '+t+': '+r.status);}return r.json().then(function(j){res[t]=j||[];});});});});return p.then(function(){return res;});}
@@ -577,9 +577,10 @@ function syncRun(reason){
   var prev;try{prev=JSON.parse(lsg(SB_SNAP)||'{}');}catch(e){prev={};}
   var p;
   if(!prev.clients){
+    syncBadge('получение данных…');
     p=sbGetAll().then(function(server){
       var empty=!server.clients.length&&!server.services.length&&!server.appointments.length;
-      if(empty)return pushAllTables();
+      if(empty){syncBadge('отправка изменений…');return pushAllTables();}
       applyServer(server);
     });
   }else{
@@ -593,7 +594,8 @@ function syncRun(reason){
         if(delta[t].del.length){var dd=delta[t].del.slice();p2=p2.then(function(){return delRows(t,dd);});}
       }
     });
-    p=p2.then(function(){return sbGetAll();}).then(function(server){applyServer(server);});
+    if(has)syncBadge('отправка изменений…');
+    p=p2.then(function(){syncBadge('получение данных…');return sbGetAll();}).then(function(server){applyServer(server);});
   }
   p.then(function(){
     lss(SB_SNAP,JSON.stringify(snapOf()));
