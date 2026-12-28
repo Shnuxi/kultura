@@ -2089,16 +2089,19 @@ async def _chain_miniapp_real(st, ctx):
             except Exception as e:
                 step('подтверждение/бонусы/отмена', False, '%s: %s' % (type(e).__name__, e))
 
-    before = len(ctx.get('admins') or [])
-    try:
-        a_nt = {'id': 'st-mn', 'date': bc.shift_ds(bc.now_ds(), 2), 'start': '12:00', 'dur': 30,
-                'serviceId': svc['id'], 'price': 1000, 'status': 'new', 'note': '',
-                'clientId': 'mselftest', 'source': 'miniapp', 'tg': MINI_TEST_TG, 'notified': False}
-        await announce_appt(a_nt)
-        step('уведомление мастеру о записи из апа (формат)',
-             any('Новая запись (апп)' in x for x in (ctx.get('admins') or [])[before:]), 'шаблон не совпал')
-    except Exception as e:
-        step('уведомление мастеру о записи из апа (формат)', False, '%s: %s' % (type(e).__name__, e))
+    if 'admins' in ctx:
+        before = len(ctx.get('admins') or [])
+        try:
+            a_nt = {'id': 'st-mn', 'date': bc.shift_ds(bc.now_ds(), 2), 'start': '12:00', 'dur': 30,
+                    'serviceId': svc['id'], 'price': 1000, 'status': 'new', 'note': '',
+                    'clientId': 'mselftest', 'source': 'miniapp', 'tg': MINI_TEST_TG, 'notified': False}
+            await announce_appt(a_nt)
+            step('уведомление мастеру о записи из апа (формат)',
+                 any('Новая запись (апп)' in x for x in (ctx.get('admins') or [])[before:]), 'шаблон не совпал')
+        except Exception as e:
+            step('уведомление мастеру о записи из апа (формат)', False, '%s: %s' % (type(e).__name__, e))
+    else:
+        skip('уведомление мастеру о записи из апа (формат)', 'проверяется в /selftest')
 
     try:
         prof = await sb_rpc('mini_profile_save', {'p_init': init, 'p_name': MINI_TEST_NAME,
