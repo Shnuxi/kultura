@@ -163,6 +163,7 @@ main{max-width:1080px;margin:0 auto;padding:28px 20px 80px}
     <button class="tab" data-tab="reports">Отчёты</button>
     <button class="tab" data-tab="settings">Настройки</button>
   </nav><span id="sync-badge" hidden style="margin-left:12px;font-size:12px;color:#8a6a4f;white-space:nowrap"></span>
+<button class="btn ghost small" id="btn-reload" title="Перезагрузить страницу и синхронизировать с базой" style="margin-left:10px">🔄 Обновить</button>
 <button class="btn ghost small" id="btn-support" style="margin-left:10px">Support</button>
 </header>
 <div id="storage-warn" class="hidden" style="max-width:1080px;margin:12px auto -8px;padding:10px 14px;border:1px solid #e0c9a8;background:#f7efe3;color:#7a5c33;border-radius:10px;font-size:13px">Просмотр без сохранения: этот просмотрщик блокирует память браузера. Данные не сохранятся — откройте файл в Safari или Chrome.</div>
@@ -510,6 +511,7 @@ main{max-width:1080px;margin:0 auto;padding:28px 20px 80px}
       <button class="chip active" data-sf="all">Все</button>
       <button class="chip" data-sf="bot">Бот</button>
       <button class="chip" data-sf="web">Сайт</button>
+      <button class="btn ghost small" id="sup-copy">📋 Копировать</button>
       <button class="btn ghost small" id="sup-refresh" style="margin-left:auto">Обновить</button>
     </div>
     <div id="sup-info" class="hint" style="margin:0 0 6px"></div>
@@ -601,6 +603,7 @@ function syncRun(reason){
     lss(SB_SNAP,JSON.stringify(snapOf()));
     var _dc=0;SB_TABLES.forEach(function(t){var dd=(typeof delta==='object'&&delta)?delta[t]:null;if(dd)_dc+=(dd.up?dd.up.length:0)+(dd.del?dd.del.length:0);});
     try{supLog('sync_ok','синхронизировано'+(_dc?' — изменений: '+_dc:''));}catch(_e){}
+    flushSupQueue();
     syncBusy=false;syncBadge('синхронизировано');
     if(syncPending){syncPending=false;queueSync();}
   }).catch(function(e){
@@ -2019,11 +2022,18 @@ document.getElementById('rec-body').addEventListener('click',function(e){
 // ---------- Support: логи ----------
 var supSrcF='all', supData=null;
 function supFmtTs(ts){var d=new Date(ts);if(isNaN(d.getTime()))return String(ts||'');var p=function(n){return (n<10?'0':'')+n;};return p(d.getDate())+'.'+p(d.getMonth()+1)+' '+p(d.getHours())+':'+p(d.getMinutes());}
-function supBadge(src){return src==='bot'?'<span class="sup-badge" style="background:#e5f2e6;color:#385c43">бот</span>':'<span class="sup-badge" style="background:#efe9e2;color:#8a6a4f">сайт</span>';}
+function supBadge(src){if(src==='bot')return '<span class="sup-badge" style="background:#e5f2e6;color:#385c43">бот</span>';if(src==='local')return '<span class="sup-badge" style="background:#ece9e4;color:#7a7268">локально</span>';return '<span class="sup-badge" style="background:#efe9e2;color:#8a6a4f">сайт</span>';}
+var SUP_QK='kulturaSupQueue';
+function supQGet(){try{var a=JSON.parse(localStorage.getItem(SUP_QK)||'[]');return Array.isArray(a)?a:[];}catch(e){return [];}}
+function supQSet(a){try{localStorage.setItem(SUP_QK,JSON.stringify(a.slice(-50)));}catch(e){}}
 function supLog(type,msg){
   if(!appKey())return;
   var rec={id:'w'+Date.now().toString(36)+Math.random().toString(36).slice(2,7),data:{ts:new Date().toISOString(),src:'web',type:type,msg:String(msg).slice(0,200)}};
-  try{sbReq('POST','logs','',[rec]).catch(function(){});}catch(e){}
+  try{sbReq('POST','logs','',[rec]).catch(function(){var q=supQGet();q.push(rec);supQSet(q);});}catch(e){var q=supQGet();q.push(rec);supQSet(q);}
+}
+function flushSupQueue(){
+  var q=supQGet();if(!q.length||!appKey())return;
+  sbReq('POST','logs','',q).then(function(r){if(r.ok)supQSet([]);}).catch(function(){});
 }
 function supLoad(){
   if(!appKey()){if(!askAppKey())return;}
@@ -2038,8 +2048,15 @@ function supLoad(){
     supRender();
   }).catch(function(e){
     syncBadge('');
+    var q=supQGet();
     var el=document.getElementById('sup-body');
-    if(el)el.innerHTML='<p class="hint">Логи пока недоступны: '+esc(String(e).slice(0,120))+'</p>';
+    var h='<p class="hint">База недоступна: '+esc(String(e).slice(0,120))+'</p>';
+    if(q.length){
+      h+='<div class="sec-h" style="margin-top:10px">Не отправлено ('+q.length+')</div>';
+      q.forEach(function(d){h+='<div class="sup-row"><span class="sup-t">'+esc(supFmtTs(d.ts))+'</span>'+supBadge('local')+'<span class="sup-msg"><b>'+esc(d.type||'')+'</b>'+(d.msg?' — '+esc(d.msg):'')+'</span></div>';});
+      h+='<p class="hint">Эти события отправятся в базу сами, когда связь вернётся.</p>';
+    }
+    if(el)el.innerHTML=h;
   });
 }
 function supRender(){
@@ -2051,6 +2068,17 @@ function supRender(){
   var h='';list.forEach(function(d){h+='<div class="sup-row"><span class="sup-t">'+esc(supFmtTs(d.ts))+'</span>'+supBadge(d.src)+'<span class="sup-msg"><b>'+esc(d.type||'')+'</b>'+(d.msg?' — '+esc(d.msg):'')+'</span></div>';});
   el.innerHTML=h;
 }
+document.getElementById('btn-reload').addEventListener('click',function(){location.reload();});
+document.getElementById('sup-copy').addEventListener('click',function(){
+  var lines=[];
+  supQGet().forEach(function(d){lines.push(supFmtTs(d.ts)+' | локально | '+(d.type||'')+' — '+(d.msg||''));});
+  (supData||[]).forEach(function(d){lines.push(supFmtTs(d.ts)+' | '+(d.src||'web')+' | '+(d.type||'')+' — '+(d.msg||''));});
+  if(!lines.length)lines.push('Событий нет');
+  var txt='Kultura логи ('+new Date().toLocaleString()+'):\n'+lines.join('\n');
+  var done=function(){var i=document.getElementById('sup-info');if(i)i.textContent='Скопировано — вставь в чат с Алисой';};
+  if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(txt).then(done,function(){alert(txt);});
+  else alert(txt);
+});
 document.getElementById('btn-support').addEventListener('click',function(){show('modal-support');supLoad();});
 document.getElementById('sup-refresh').addEventListener('click',supLoad);
 document.getElementById('sup-close').addEventListener('click',function(){hide('modal-support');});
