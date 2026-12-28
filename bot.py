@@ -13,6 +13,7 @@ import asyncio
 import base64
 import copy
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -64,6 +65,14 @@ PING_WARN_COOLDOWN = 3600  # предупреждения о пинге не ч�
 PING_LAST_WARN = 0.0
 BOOT_TS = time.time()  # время старта процесса — для аптайма в /diag
 
+# ---------------- живой E2E мини-аппа ----------------
+MINI_TEST_TG = 900000001  # фейковый Telegram-ID тестового клиента
+MINI_TEST_NAME = '🧪 Тест Мини-апп'
+MINI_TEST_PHONE = '+7 000 000-00-00'
+MINI_TEST_LAST_TS = 0.0
+MINI_TEST_LAST_OK = None
+MINI_TEST_LAST_DETAIL = ''
+
 
 # ---------------- Supabase ----------------
 def sb_headers():
@@ -93,6 +102,59 @@ async def sb_upsert(table, rows):
 
 async def sb_upsert_one(table, record):
     await sb_upsert(table, [{'id': record['id'], 'data': record}])
+
+
+async def sb_rpc(name, args):
+    async with HTTP.post('%s/rest/v1/rpc/%s' % (SB_URL, name), headers=sb_headers(), json=args) as r:
+        if r.status != 200:
+            raise RuntimeError('RPC %s -> %s %s' % (name, r.status, (await r.text())[:200]))
+        return await r.json()
+
+
+async def sb_get_where(table, query):
+    async with HTTP.get('%s/rest/v1/%s?select=id,data&%s' % (SB_URL, table, query), headers=sb_headers()) as r:
+        if r.status != 200:
+            raise RuntimeError('GET %s -> %s' % (table, r.status))
+        return await r.json()
+
+
+async def sb_delete(table, item_id):
+    async with HTTP.delete('%s/rest/v1/%s?id=eq.%s' % (SB_URL, table, item_id), headers=sb_headers()) as r:
+        if r.status not in (200, 204):
+            raise RuntimeError('DELETE %s -> %s' % (table, r.status))
+
+
+def sb_json_filter(field, val):
+    # Фильтр PostgREST по полю внутри data: data->>field=eq.val (с экранированием URL).
+    import urllib.parse as _up
+    return _up.quote('data->>%s' % field, safe='') + '=eq.' + _up.quote(str(val), safe='')
+
+
+def mini_sign_init(tg_id, bad=False):
+    # initData, подписанная по правилам Telegram, — для живого E2E мини-аппа.
+    import urllib.parse as _up
+    user = {'id': tg_id, 'first_name': 'Тест', 'last_name': 'Мини-апп', 'username': 'selftest_mini'}
+    auth = int(time.time())
+    pairs = [
+        'auth_date=%d' % auth,
+        'user=' + _up.quote(json.dumps(user, ensure_ascii=False, separators=(',', ':'))),
+    ]
+    dcs = chr(10).join(sorted(pairs))
+    secret = hmac.new(b'WebAppData', (BOT_TOKEN or '').encode(), hashlib.sha256).digest()
+    sig = hmac.new(secret, dcs.encode(), hashlib.sha256).hexdigest()
+    if bad:
+        sig = '0' * 64
+    return dcs + '&hash=' + sig
+
+
+async def mini_test_cleanup():
+    # Убрать тестовые данные мини-аппа: клиент tg=MINI_TEST_TG и все его записи.
+    appts = await sb_get_where('appointments', sb_json_filter('tg', MINI_TEST_TG))
+    for a in appts:
+        await sb_delete('appointments', a['id'])
+    rows = await sb_get_where('clients', sb_json_filter('tg', MINI_TEST_TG))
+    for c in rows:
+        await sb_delete('clients', c['id'])
 
 
 def b36(n):
@@ -978,6 +1040,21 @@ async def cmd_paytest(m: Message):
         await m.answer('(тест) Не получилось отправить: %s' % e)
 
 
+@dp.message(Command('mtest', ignore_case=True))
+async def cmd_mtest(m: Message):
+    # Живой E2E мини-аппа: RPC создают тестовую запись, проверяют подтверждение,
+    # защиту бонусов, отмену и профиль, затем чистят следы.
+    if m.from_user.id != ADMIN_CHAT_ID:
+        return
+    await m.answer('🧪 Запускаю живой E2E мини-аппа (создаёт и удаляет тестовую запись)...')
+    try:
+        okc, detail = await _chain_miniapp_real(STATE, {'real_state': STATE})
+        await m.answer(('✅ Мини-апп живой E2E:\n%s' if okc else '❌ Мини-апп, есть проблемы:\n%s') % detail)
+    except Exception as e:
+        await notify_fail('mtest', e, force=True)
+        await m.answer('❌ Прогон не прошёл: %s: %s' % (type(e).__name__, e))
+
+
 # ---------------- напоминания ----------------
 def remind24_list(now):
     """Записи, у которых наступило время напоминания РОВНО за 24 часа:
@@ -1806,6 +1883,256 @@ async def _chain_manual(st, ctx):
     finally:
         globals()['ADMIN_CHAT_ID'] = old_admin
 
+async def _chain_miniapp_real(st, ctx):
+    # Мини-апп: живой E2E по RPC — максимальный набор проверок:
+    # вход по подписи initData (+ подделка и пустая строка), каталог и настройки,
+    # отказы (прошлое, нерабочий день, мусорное время, вне часов, чужая услуга),
+    # создание записи со сверкой цены с расчётом бота, двойная запись, подтверждение
+    # (в т.ч. повторное), защита лимита бонусов, отмена (в т.ч. повторная),
+    # сохранение профиля со сверкой в базе, доступность страницы на Pages.
+    # Единственная цепочка с реальной записью в базу: следы (клиент tg=900000001 и его
+    # запись) чистятся и в начале, и в конце прогона.
+    global MINI_TEST_LAST_TS, MINI_TEST_LAST_OK, MINI_TEST_LAST_DETAIL
+    t0 = time.time()
+    ok_all = True
+    steps = []
+
+    def step(name, okc, d=''):
+        nonlocal ok_all
+        ok_all = ok_all and bool(okc)
+        steps.append('%s %s%s' % ('✅' if okc else '❌', name, (' — ' + str(d)[:140]) if d else ''))
+
+    def skip(name, why=''):
+        steps.append('⏭️ %s%s' % (name, (' — ' + why) if why else ''))
+
+    rs = ctx.get('real_state') or STATE
+    rs_st = rs.get('settings') or {}
+
+    async def bail():
+        MINI_TEST_LAST_TS, MINI_TEST_LAST_OK, MINI_TEST_LAST_DETAIL = time.time(), False, ' · '.join(steps)
+        return False, ' · '.join(steps)
+
+    try:
+        await mini_test_cleanup()
+        step('чистка следов прошлого прогона', True)
+    except Exception as e:
+        step('чистка следов прошлого прогона', False, '%s: %s' % (type(e).__name__, e))
+        return await bail()
+
+    init = mini_sign_init(MINI_TEST_TG)
+    bad = mini_sign_init(MINI_TEST_TG, bad=True)
+    book_args = lambda svc, d, t, promo: {'p_init': init, 'p_name': MINI_TEST_NAME,
+                                          'p_phone': MINI_TEST_PHONE, 'p_service': svc,
+                                          'p_date': d, 'p_time': t, 'p_promo': promo,
+                                          'p_bday': '', 'p_silent': True}
+
+    try:
+        got = await sb_rpc('mini_check_init', {'p_init': init})
+        step('вход по подписи initData', got == MINI_TEST_TG, 'mini_check_init вернул %r' % (got,))
+        fake = await sb_rpc('mini_check_init', {'p_init': bad})
+        step('защита от подделки (битый hash)', fake is None, 'вернул %r' % (fake,))
+        empty = await sb_rpc('mini_check_init', {'p_init': ''})
+        step('пустая initData отклоняется', empty is None, 'вернул %r' % (empty,))
+    except Exception as e:
+        step('связь с RPC мини-аппа', False, '%s: %s' % (type(e).__name__, e))
+        return await bail()
+
+    try:
+        b_bad = await sb_rpc('mini_bootstrap', {'p_init': bad})
+        step('bootstrap не пускает с битой подписью', b_bad.get('ok') is False and str(b_bad.get('error', '')) == 'auth',
+             'ответ: %r' % (b_bad,))
+        b = await sb_rpc('mini_bootstrap', {'p_init': init})
+        step('каталог и настройки (mini_bootstrap)', b.get('ok') is True, str(b.get('error', ''))[:120])
+    except Exception as e:
+        step('связь с RPC мини-аппа', False, '%s: %s' % (type(e).__name__, e))
+        return await bail()
+    svcs = b.get('services') or []
+    stt = b.get('settings') or {}
+    step('услуги в каталоге', len(svcs) > 0, 'услуг: %d' % len(svcs))
+    step('настройки содержат рабочие дни', bool(stt.get('days')), 'нет поля days')
+    step('клиент по тестовому tg не закреплён', (b.get('client') or None) is None,
+         'найден чужой клиент по тестовому tg')
+    if not (b.get('ok') and svcs):
+        return await bail()
+
+    svc = svcs[0]
+    sd = svc.get('data') or {}
+    dur = max(10, int(sd.get('dur') or 30))
+
+    # --- негативные проверки (записи не создают) ---
+    try:
+        r1 = await sb_rpc('mini_book', book_args(svc['id'], '2020-01-01', '12:00', ''))
+        step('запись в прошлое отклоняется',
+             r1.get('ok') is False and 'прошла' in str(r1.get('error', '')), 'ответ: %r' % (r1,))
+        r2 = await sb_rpc('mini_book', book_args('selftest-nope', bc.shift_ds(bc.now_ds(), 2), '12:00', ''))
+        step('несуществующая услуга отклоняется',
+             r2.get('ok') is False and 'Услуга не найдена' in str(r2.get('error', '')), 'ответ: %r' % (r2,))
+        r3 = await sb_rpc('mini_book', book_args(svc['id'], bc.shift_ds(bc.now_ds(), 2), '99:99', ''))
+        step('мусорное время отклоняется («Некорректное время» — маркер нового SQL)',
+             r3.get('ok') is False and 'Некорректное время' in str(r3.get('error', '')), 'ответ: %r' % (r3,))
+    except Exception as e:
+        step('негативные проверки mini_book', False, '%s: %s' % (type(e).__name__, e))
+
+    # нерабочий день: ближайший из 20 дней не из рабочих
+    wd = set(bc.working_days(rs_st, 20))
+    off = None
+    for k in range(1, 21):
+        ds_ = bc.shift_ds(bc.now_ds(), k)
+        if ds_ not in wd:
+            off = ds_
+            break
+    if off:
+        try:
+            r4 = await sb_rpc('mini_book', book_args(svc['id'], off, '12:00', ''))
+            step('нерабочий день отклоняется',
+                 r4.get('ok') is False and 'не ведётся' in str(r4.get('error', '')), 'ответ: %r' % (r4,))
+        except Exception as e:
+            step('нерабочий день отклоняется', False, '%s: %s' % (type(e).__name__, e))
+    else:
+        skip('нерабочий день отклоняется', 'все 20 дней рабочие')
+
+    # время вне рабочих часов: до открытия или после закрытия
+    day0 = next((d for d in bc.working_days(rs_st, 14) if d > bc.now_ds()), None)
+    hh0 = bc.day_hours(rs_st, day0) if day0 else None
+    bad_time = None
+    if hh0:
+        if hh0[0] >= 30:
+            bad_time = bc.to_hhmm(hh0[0] - 30)
+        elif hh0[1] + 10 <= 1435:
+            bad_time = bc.to_hhmm(hh0[1] + 10)
+    if day0 and bad_time:
+        try:
+            r5 = await sb_rpc('mini_book', book_args(svc['id'], day0, bad_time, ''))
+            step('время вне рабочих часов отклоняется',
+                 r5.get('ok') is False and 'Время вне рабочих часов' in str(r5.get('error', '')),
+                 'ответ: %r' % (r5,))
+        except Exception as e:
+            step('время вне рабочих часов отклоняется', False, '%s: %s' % (type(e).__name__, e))
+    else:
+        skip('время вне рабочих часов отклоняется', 'не нашлось время до открытия/после закрытия')
+
+    # --- позитивный прогон: одна запись на всё ---
+    slot = None
+    day = None
+    for ds_ in bc.working_days(rs_st, 14):
+        if ds_ <= bc.now_ds():
+            continue
+        cand = bc.slots_for_day(rs_st, ds_, rs.get('appointments') or [], dur, 15)
+        if cand:
+            day, slot = ds_, cand[0][0]
+            break
+    step('свободный слот для тестовой записи', bool(slot), 'рабочих дней: %d' % len(bc.working_days(rs_st, 14)))
+
+    aid = None
+    if slot:
+        try:
+            book = await sb_rpc('mini_book', book_args(svc['id'], day, slot, 'SELFTEST-FAKE'))
+            step('создание записи (mini_book)', book.get('ok') is True, str(book.get('error', ''))[:120])
+            aid = book.get('id')
+        except Exception as e:
+            step('создание записи (mini_book)', False,
+                 '%s: %s — возможно, не выполнен новый SQL (p_silent)' % (type(e).__name__, e))
+        if aid:
+            try:
+                KNOWN_APPTS.add(aid)
+                KNOWN_STATUS[aid] = 'new'
+            except Exception:
+                pass
+            try:
+                # сверка цены: RPC должен совпасть с расчётом бота (база → тихие часы, промо фейк)
+                t_min = bc.to_min(slot)
+                pct = bc.quiet_pct(rs_st, t_min)
+                expect = bc.price_with_quiet(int(sd.get('price') or 0), pct)
+                step('цена совпадает с расчётом бота (база → тихие часы)',
+                     int(book.get('price') or -1) == expect,
+                     'RPC %s, ожидалось %s' % (book.get('price'), expect))
+                step('несуществующий промокод не даёт скидки', int(book.get('promo_pct') or -1) == 0,
+                     'promo_pct=%r' % (book.get('promo_pct'),))
+                rows = await sb_get_where('appointments', 'id=eq.%s' % aid)
+                a0 = (rows[0] or {}).get('data') if rows else None
+                step('запись в базе: статус «new», источник «апп», время HH:MM',
+                     bool(a0) and a0.get('status') == 'new' and a0.get('source') == 'miniapp'
+                     and re.match(r'^\d{1,2}:\d{2}$', str(a0.get('start') or '')) is not None,
+                     'status=%r start=%r' % ((a0 or {}).get('status'), (a0 or {}).get('start')))
+            except Exception as e:
+                step('сверка записи и цены', False, '%s: %s' % (type(e).__name__, e))
+            # двойная запись на тот же слот
+            try:
+                r_dup = await sb_rpc('mini_book', book_args(svc['id'], day, slot, ''))
+                step('двойная запись на тот же слот отклоняется',
+                     r_dup.get('ok') is False and 'занято' in str(r_dup.get('error', '')), 'ответ: %r' % (r_dup,))
+            except Exception as e:
+                step('двойная запись на тот же слот отклоняется', False, '%s: %s' % (type(e).__name__, e))
+            try:
+                conf = await sb_rpc('mini_confirm', {'p_init': init, 'p_id': aid})
+                step('подтверждение (mini_confirm)', conf.get('ok') is True, str(conf.get('error', ''))[:120])
+                rows = await sb_get_where('appointments', 'id=eq.%s' % aid)
+                step('статус «подтверждена» в базе', bool(rows) and (rows[0].get('data') or {}).get('status') == 'confirmed')
+                conf2 = await sb_rpc('mini_confirm', {'p_init': init, 'p_id': aid})
+                step('повторное подтверждение не ломает запись', conf2.get('ok') is True, 'вернул %r' % (conf2,))
+                lim = await sb_rpc('mini_bonus_spend', {'p_init': init, 'p_id': aid, 'p_amount': 999999})
+                step('защита лимита бонусов (списать слишком много нельзя)',
+                     lim.get('ok') is False and ('бонус' in str(lim.get('error', '')) or 'отключена' in str(lim.get('error', ''))),
+                     'ответ: %r' % (lim,))
+                zero = await sb_rpc('mini_bonus_spend', {'p_init': init, 'p_id': aid, 'p_amount': 0})
+                step('списание нуля не ломает запись', zero.get('ok') is True, str(zero.get('error', ''))[:120])
+                canc = await sb_rpc('mini_cancel', {'p_init': init, 'p_id': aid, 'p_silent': True})
+                step('отмена записи (mini_cancel)', canc.get('ok') is True, str(canc.get('error', ''))[:120])
+                rows = await sb_get_where('appointments', 'id=eq.%s' % aid)
+                step('статус «отменена» в базе', bool(rows) and (rows[0].get('data') or {}).get('status') == 'canceled')
+                canc2 = await sb_rpc('mini_cancel', {'p_init': init, 'p_id': aid, 'p_silent': True})
+                step('повторная отмена честно отклоняется', canc2.get('ok') is False, 'вернул %r' % (canc2,))
+                rows = await sb_get_where('appointments', 'id=eq.%s' % aid)
+                step('повторная отмена не меняет статус',
+                     bool(rows) and (rows[0].get('data') or {}).get('status') == 'canceled')
+                KNOWN_STATUS[aid] = 'canceled'
+            except Exception as e:
+                step('подтверждение/бонусы/отмена', False, '%s: %s' % (type(e).__name__, e))
+
+    before = len(ctx.get('admins') or [])
+    try:
+        a_nt = {'id': 'st-mn', 'date': bc.shift_ds(bc.now_ds(), 2), 'start': '12:00', 'dur': 30,
+                'serviceId': svc['id'], 'price': 1000, 'status': 'new', 'note': '',
+                'clientId': 'mselftest', 'source': 'miniapp', 'tg': MINI_TEST_TG, 'notified': False}
+        await announce_appt(a_nt)
+        step('уведомление мастеру о записи из апа (формат)',
+             any('Новая запись (апп)' in x for x in (ctx.get('admins') or [])[before:]), 'шаблон не совпал')
+    except Exception as e:
+        step('уведомление мастеру о записи из апа (формат)', False, '%s: %s' % (type(e).__name__, e))
+
+    try:
+        prof = await sb_rpc('mini_profile_save', {'p_init': init, 'p_name': MINI_TEST_NAME,
+                                                  'p_phone': MINI_TEST_PHONE, 'p_bday': ''})
+        step('сохранение профиля (mini_profile_save)', prof.get('ok') is True, str(prof.get('error', ''))[:120])
+        rows = await sb_get_where('clients', sb_json_filter('tg', MINI_TEST_TG))
+        c0 = (rows[0] or {}).get('data') if rows else None
+        step('профиль записался в базу (имя и телефон)',
+             bool(c0) and c0.get('name') == MINI_TEST_NAME and c0.get('phone') == MINI_TEST_PHONE,
+             'в базе: %r' % ((c0 or {}).get('name'), (c0 or {}).get('phone')))
+    except Exception as e:
+        step('сохранение профиля (mini_profile_save)', False, '%s: %s' % (type(e).__name__, e))
+
+    try:
+        async with HTTP.get(MINIAPP_URL) as r:
+            page = await r.text()
+        step('страница мини-аппа доступна на Pages (HTTP 200)', r.status == 200, 'HTTP %s' % r.status)
+        step('страница содержит вызовы RPC записи',
+             'mini_book' in page and 'mini_confirm' in page and len(page) > 10000,
+             'маркеры не найдены' if 'mini_book' not in page or 'mini_confirm' not in page else '')
+    except Exception as e:
+        step('страница мини-аппа доступна на Pages (HTTP 200)', False, '%s: %s' % (type(e).__name__, e))
+
+    try:
+        await mini_test_cleanup()
+        rows = await sb_get_where('clients', sb_json_filter('tg', MINI_TEST_TG))
+        step('тестовые данные удалены, база чистая', not rows, 'осталось клиентов по тестовому tg: %d' % len(rows))
+    except Exception as e:
+        step('тестовые данные удалены', False, '%s: %s' % (type(e).__name__, e))
+
+    detail = ' · '.join(steps) + ' (%.1f с)' % (time.time() - t0)
+    MINI_TEST_LAST_TS, MINI_TEST_LAST_OK, MINI_TEST_LAST_DETAIL = time.time(), ok_all, detail
+    return ok_all, detail
+
 
 SELFTEST_CHAINS = [
     ('Реестр кнопок и состояний', _chain_registry),
@@ -1821,6 +2148,7 @@ SELFTEST_CHAINS = [
     ('Отзыв после визита', _chain_feedback),
     ('Оплата из панели', _chain_payment),
     ('Ручные команды', _chain_manual),
+    ('Мини-апп: живой E2E', _chain_miniapp_real),
 ]
 
 
@@ -1996,6 +2324,14 @@ async def cmd_diag(m: Message):
     except Exception as e:
         ok_all = False
         lines.append('8️⃣ Бэкапы: ❌ проверка не удалась: %s: %s' % (type(e).__name__, str(e)[:120]))
+    if MINI_TEST_LAST_TS:
+        lines.append('9️⃣ Мини-апп (живой E2E): %s %s'
+                     % ('✅' if MINI_TEST_LAST_OK else '❌', _ago(MINI_TEST_LAST_TS)))
+        if MINI_TEST_LAST_OK is False:
+            ok_all = False
+    else:
+        lines.append('9️⃣ Мини-апп (живой E2E): ❔ ещё не запускалась (крутится в самопроверке раз в %d мин)'
+                     % (SELFTEST_INTERVAL // 60))
     lines.append('6️⃣ Админ: id %s (отчёт продублирован в поддержку)' % ADMIN_CHAT_ID)
     now_msk = datetime.now(timezone(timedelta(hours=3)))
     lines.append('🕐 Время бота: %s МСК' % now_msk.strftime('%H:%M:%S, %d.%m.%Y'))
@@ -2689,6 +3025,9 @@ MANUAL_TXT = (
     '• /testfail — живая проверка «🚨 Сбой бота»: обход записей уронится настоящей ошибкой, уведомление придёт в течение минуты\n\n'
     '• /fbtest — тест цепочки отзыва: настоящая отправка, но в чат поддержки\n\n'
     '• /paytest — тест уведомления об оплате: настоящий формат, но в чат поддержки\n\n'
+    '• /mtest — живой E2E мини-аппа: около 25 проверок — вход, подделка подписи, каталог,\n'
+    '  отказы (прошлое/нерабочий день/мусорное время/чужая услуга), цена по расчёту бота,\n'
+    '  двойная запись, подтверждение, бонусы, отмена, профиль, страница на Pages\n\n'
     '2️⃣ Записи\n'
     '• /check — записи на сегодня и завтра + кандидаты на приглашение\n'
     '• Панель → «Все записи»: фильтры, сортировка, группировка по дням, клик → карточка записи и клиента\n\n'
@@ -2770,7 +3109,8 @@ async def cmd_helpsup(m: Message):
                    '/helpsup — этот список\n'
                    '/manual — ручные проверки всех функций по шагам\n'
                    '/remindnow — кому уйдут напоминания прямо сейчас\n'
-                   '/testfail — живая проверка «🚨 Сбой бота»: настоящая ошибка в обходе записей, уведомление в течение минуты\n\n'
+                   '/testfail — живая проверка «🚨 Сбой бота»: настоящая ошибка в обходе записей, уведомление в течение минуты\n'
+                   '/mtest — живой E2E мини-аппа: реальный прогон RPC (запись → подтверждение → бонусы → отмена → чистка)\n\n'
                    '/bonus — правила бонусной программы (клиентская команда)\n\n'
                    '/fbtest — тест цепочки отзыва: настоящая отправка, но в чат поддержки\n\n'
                    '/paytest — тест уведомления об оплате: настоящий формат, но в чат поддержки\n\n'
@@ -2891,6 +3231,7 @@ async def setup_commands():
         BotCommand(command='testfail', description='Тест «Сбой бота»'),
         BotCommand(command='fbtest', description='Тест отзыва (в поддержку)'),
         BotCommand(command='paytest', description='Тест оплаты (в поддержку)'),
+        BotCommand(command='mtest', description='Живой E2E мини-аппа'),
     ]
     try:
         await bot.set_my_commands(common)
