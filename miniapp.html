@@ -183,6 +183,8 @@ const SB_KEY = 'sb_publishable_udJ3Xv0qWUWi0p02E_OGiQ_ImVSq6aP';
 const PROGRAM_NAME = 'KULTURA CLUB'; // название программы лояльности (придумано, меняется одной строкой)
 const BOT_USERNAME = 'kultura_beauty_byalexandrova_bot'; // для ссылок «Открыть чат с ботом»
 const STUDIO_ADDRESS = 'Москва, Сущёвская улица, 21'; // адрес для «Проложить маршрут»
+const STUDIO_COORDS = '55.782309,37.600504'; // координаты студии (Александрова Бьюти) для маршрута
+const STUDIO_MAP_URL = 'https://yandex.ru/maps/org/aleksandrova_byuti/169743293280/'; // карточка организации в Яндекс Картах (fallback)
 const LOYAL_STEPS = 8; // штампов на карте лояльности: каждый N-й визит — подарок
 function rawHashData() {
   const m = (location.hash || '').match(/tgWebAppData=([^&]+)/);
@@ -941,9 +943,20 @@ document.addEventListener('click', function (ev) {
   if (act === 'home') { TAB = 'home'; FLOW.cat = null; FLOW.svc = null; FLOW.day = null; FLOW.time = null; FLOW.chip = null; FLOW.promo = ''; FLOW.last_id = null; setTab('home'); return; }
   if (act === 'go-serv') { return setTab('serv'); }
   if (act === 'route') {
-    const url = 'https://yandex.ru/maps/?text=' + encodeURIComponent(STUDIO_ADDRESS);
-    if (tg && typeof tg.openLink === 'function') { try { tg.openLink(url); } catch (e) { window.open(url, '_blank'); } }
-    else window.open(url, '_blank');
+    const openUrl = function(url) {
+      if (tg && typeof tg.openLink === 'function') { try { tg.openLink(url); } catch (e) { window.open(url, '_blank'); } }
+      else window.open(url, '_blank');
+    };
+    const fallback = function() { openUrl(STUDIO_MAP_URL); };
+    if (tg && typeof tg.requestLocation === 'function') {
+      try {
+        tg.requestLocation(function(pos) {
+          if (pos && typeof pos.latitude === 'number' && typeof pos.longitude === 'number') {
+            openUrl('https://yandex.ru/maps/?rtext=' + pos.latitude + ',' + pos.longitude + '~' + STUDIO_COORDS + '&rtt=auto');
+          } else fallback();
+        });
+      } catch (e) { fallback(); }
+    } else fallback();
     return;
   }
   if (act.startsWith('cat:')) { FLOW.cat = act.split(':')[1]; FLOW.chip = FLOW.cat; FLOW.svc = null; FLOW.day = null; FLOW.time = null; if (TAB === 'home') { TAB = 'serv'; syncNav('serv'); } return render(); }
