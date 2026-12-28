@@ -292,6 +292,26 @@ main{max-width:1080px;margin:0 auto;padding:28px 20px 80px}
     </div>
     <div class="fld"><label>Скидка в тихие часы, % (0 — выключено)</label><input type="number" id="set-quiet-pct" min="0" max="90" value="0"></div>
     <p class="hint">Часы, когда записи идут хуже. В виджете бота они будут помечены скидкой; в панели при записи в это время появится кнопка «Применить скидку».</p>
+    <div class="sec-h">Приглашения клиентам</div>
+    <p class="hint" style="margin-top:0">Бот сам предлагает повторную запись тем, у кого после последнего визита прошло больше указанного числа дней и новой записи в этой категории нет. Отправка — только в окне ниже (время московское).</p>
+    <div class="two">
+      <div class="fld"><label>Отправлять с, часов</label><input type="number" id="set-inv-start" min="0" max="23" value="10"></div>
+      <div class="fld"><label>Отправлять до, часов (не включая)</label><input type="number" id="set-inv-end" min="1" max="24" value="22"></div>
+    </div>
+    <div class="two">
+      <div class="fld"><label>Брови — через, дней</label><input type="number" id="set-inv-brows" min="1" max="365" value="30"></div>
+      <div class="fld"><label>Ресницы — через, дней</label><input type="number" id="set-inv-lashes" min="1" max="365" value="60"></div>
+    </div>
+    <div class="two">
+      <div class="fld"><label>Мужское — через, дней</label><input type="number" id="set-inv-men" min="1" max="365" value="30"></div>
+      <div class="fld"><label>Прочее — через, дней</label><input type="number" id="set-inv-other" min="1" max="365" value="60"></div>
+    </div>
+    <div class="fld"><label>Текст для бровей (пусто — стандартный)</label><textarea id="set-inv-text-brows" rows="3"></textarea></div>
+    <div class="fld"><label>Текст для ресниц (пусто — стандартный)</label><textarea id="set-inv-text-lashes" rows="3"></textarea></div>
+    <div class="fld"><label>Текст для мужского (пусто — стандартный)</label><textarea id="set-inv-text-men" rows="3"></textarea></div>
+    <div class="fld"><label>Текст для прочего (пусто — стандартный)</label><textarea id="set-inv-text-other" rows="3"></textarea></div>
+    <p class="hint">Плейсхолдеры: {имя}, {услуга}, {бонус} — бот подставит их сам. Пустое поле означает стандартный текст. Ниже — кому приглашения уйдут и кому уже уходили.</p>
+    <div id="inv-body"></div>
     <div class="sec-h">Закрытые окна</div>
     <p class="hint" style="margin-top:0">Обеды, отпуска и отдельные нерабочие дни: на это время записи не попадут.</p>
     <div id="breaks-body"></div>
@@ -1496,6 +1516,67 @@ document.getElementById('s-cancel').onclick=function(){hide('modal-service');};
 document.getElementById('add-service').onclick=function(){openServiceModal(null);};
 
 // ---------- настройки ----------
+var INV_LABELS={brows:'Брови',lashes:'Ресницы',men:'Мужское',other:'Прочее'};
+var INV_DEF={brows:30,lashes:60,men:30,other:60};
+function fillInv(){
+  if(!state.settings.inv||typeof state.settings.inv!=='object')state.settings.inv={};
+  var inv=state.settings.inv;
+  if(!inv.days||typeof inv.days!=='object')inv.days={};
+  if(!inv.text||typeof inv.text!=='object')inv.text={};
+  document.getElementById('set-inv-start').value=String(inv.start==null?10:inv.start);
+  document.getElementById('set-inv-end').value=String(inv.end==null?22:inv.end);
+  ['brows','lashes','men','other'].forEach(function(c){
+    document.getElementById('set-inv-'+c).value=String(inv.days[c]==null?INV_DEF[c]:inv.days[c]);
+    document.getElementById('set-inv-text-'+c).value=inv.text[c]||'';
+  });
+}
+function invNorm(c){var inv=state.settings.inv||{};var v=(inv.days&&inv.days[c]!=null)?+inv.days[c]:INV_DEF[c];return Math.max(1,Math.min(365,v||60));}
+function invCandidates(){
+  var d=new Date();var td=d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2);
+  var t=Date.parse(td+'T00:00:00');
+  var out=[];
+  (state.clients||[]).forEach(function(cl){
+    if(!cl.tg||cl.bl)return;
+    var last={},fut={};
+    (state.appointments||[]).forEach(function(a){
+      if(a.clientId!==cl.id||!a.date)return;
+      var svc=null;for(var i=0;i<(state.services||[]).length;i++){if(state.services[i].id===a.serviceId){svc=state.services[i];break;}}
+      var c=((svc&&svc.cat)||'')||'other';
+      if(a.status==='done'){if(!last[c]||a.date>last[c])last[c]=a.date;}
+      else if((a.status==='new'||a.status==='confirmed')&&a.date>=td)fut[c]=1;
+    });
+    var iv=cl.inv||{};
+    Object.keys(last).forEach(function(c){
+      var days=Math.floor((t-Date.parse(last[c]+'T00:00:00'))/86400000);
+      if(days<invNorm(c)||fut[c])return;
+      if(iv[c]&&iv[c]>=last[c])return;
+      out.push({cl:cl,cat:c,days:days,norm:invNorm(c)});
+    });
+  });
+  out.sort(function(a,b){return a.days-b.days;});
+  return out;
+}
+function renderInvitations(){
+  var h='';
+  var cands=invCandidates();
+  h+='<div class="sec-h" style="margin-top:16px">Запланированы сейчас</div>';
+  if(!cands.length)h+='<p class="hint" style="margin-top:0">Кандидатов нет — никому приглашение сейчас не уйдёт.</p>';
+  cands.forEach(function(x){
+    h+='<div class="svc-row"><b>'+esc(x.cl.name||'Без имени')+'</b><span class="meta">'+INV_LABELS[x.cat]+' — прошло '+x.days+' дн. (норма '+x.norm+')</span></div>';
+  });
+  h+='<div class="sec-h" style="margin-top:16px">История приглашений</div>';
+  var hist=[];
+  (state.clients||[]).forEach(function(cl){
+    var iv=cl.inv||{};
+    Object.keys(iv).forEach(function(c){hist.push({cl:cl,cat:c,when:iv[c]});});
+  });
+  hist.sort(function(a,b){return String(a.when)<String(b.when)?1:-1;});
+  if(!hist.length)h+='<p class="hint" style="margin-top:0">Приглашений ещё не отправляли.</p>';
+  hist.slice(0,60).forEach(function(x){
+    h+='<div class="svc-row"><b>'+esc(x.cl.name||'Без имени')+'</b><span class="meta">'+INV_LABELS[x.cat]+' — отправлено '+esc(x.when)+'</span></div>';
+  });
+  document.getElementById('inv-body').innerHTML=h;
+}
 function renderSettings(){
   var html='';
   state.settings.days.forEach(function(d){
@@ -1515,6 +1596,7 @@ function renderSettings(){
   document.getElementById('set-quiet-start').value=state.settings.quietStart||'';
   document.getElementById('set-quiet-end').value=state.settings.quietEnd||'';
   document.getElementById('set-quiet-pct').value=String(state.settings.quietPct||0);
+  fillInv();
   var bh='';
   if(!state.settings.breaks.length)bh='<p class="hint">Закрытых окон нет.</p>';
   state.settings.breaks.forEach(function(b){
@@ -1523,6 +1605,7 @@ function renderSettings(){
   });
   document.getElementById('breaks-body').innerHTML=bh;
   renderWeekSchedules();
+  renderInvitations();
 }
 document.getElementById('hours-body').addEventListener('change',function(e){
   var t=e.target;
@@ -1540,6 +1623,12 @@ document.getElementById('set-bonus-maxpct').addEventListener('change',function()
 document.getElementById('set-quiet-start').addEventListener('change',function(){state.settings.quietStart=this.value||'';save();});
 document.getElementById('set-quiet-end').addEventListener('change',function(){state.settings.quietEnd=this.value||'';save();});
 document.getElementById('set-quiet-pct').addEventListener('change',function(){var v=+this.value||0;state.settings.quietPct=Math.max(0,Math.min(90,v));this.value=String(state.settings.quietPct);save();});
+document.getElementById('set-inv-start').addEventListener('change',function(){if(!state.settings.inv||typeof state.settings.inv!=='object')state.settings.inv={};var v=+this.value||0;state.settings.inv.start=Math.max(0,Math.min(23,v));this.value=String(state.settings.inv.start);save();});
+document.getElementById('set-inv-end').addEventListener('change',function(){if(!state.settings.inv||typeof state.settings.inv!=='object')state.settings.inv={};var v=+this.value||0;state.settings.inv.end=Math.max(1,Math.min(24,v));this.value=String(state.settings.inv.end);save();});
+['brows','lashes','men','other'].forEach(function(c){
+  document.getElementById('set-inv-'+c).addEventListener('change',function(){if(!state.settings.inv||typeof state.settings.inv!=='object')state.settings.inv={};if(!state.settings.inv.days||typeof state.settings.inv.days!=='object')state.settings.inv.days={};var v=+this.value||0;state.settings.inv.days[c]=Math.max(1,Math.min(365,v));this.value=String(state.settings.inv.days[c]);save();renderInvitations();});
+  document.getElementById('set-inv-text-'+c).addEventListener('change',function(){if(!state.settings.inv||typeof state.settings.inv!=='object')state.settings.inv={};if(!state.settings.inv.text||typeof state.settings.inv.text!=='object')state.settings.inv.text={};state.settings.inv.text[c]=this.value;save();});
+});
 document.getElementById('breaks-body').addEventListener('click',function(e){
   var del=e.target.closest('[data-delb]');
   if(del){state.settings.breaks=state.settings.breaks.filter(function(b){return b.id!==del.dataset.delb;});save();renderSettings();renderCalendar();}
