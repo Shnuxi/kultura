@@ -365,8 +365,47 @@ def contact_kb():
 
 
 CAT_EMOJI = {'brows': '🪶', 'lashes': '✨', 'men': '💈', '': '✦'}
-CAT_INV_DAYS = {'brows': 30, 'lashes': 60, 'men': 30}
-CAT_INV_TEXT = {'brows': 'брови', 'lashes': 'ресницы', 'men': 'уход для мужчин'}
+CAT_INV_DEFAULTS = {'brows': 30, 'lashes': 60, 'men': 30, 'other': 60}
+CAT_INV_TEXT = {'brows': 'брови', 'lashes': 'ресницы', 'men': 'уход для мужчин', 'other': 'уход'}
+INV_CAT_LABELS = {'brows': 'Брови', 'lashes': 'Ресницы', 'men': 'Мужское', 'other': 'Прочее'}
+DEFAULT_INVITE_TEXT = ('{имя}, давно не виделись! 👋 Пора обновить {услуга} ✨\n'
+                       'На балансе у Вас бонусы: {бонус} — применим при записи.\n'
+                       'Записаться можно онлайн 👇')
+
+
+def inv_cfg():
+    cfg = (STATE.get('settings') or {}).get('inv')
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def inv_days(cat):
+    days = inv_cfg().get('days') or {}
+    try:
+        v = int(days.get(cat, CAT_INV_DEFAULTS.get(cat, 60)))
+    except (TypeError, ValueError):
+        v = CAT_INV_DEFAULTS.get(cat, 60)
+    return max(1, min(365, v))
+
+
+def inv_text(cat):
+    txt = (inv_cfg().get('text') or {}).get(cat) or ''
+    return txt if txt.strip() else DEFAULT_INVITE_TEXT
+
+
+def inv_window():
+    cfg = inv_cfg()
+    try:
+        h0 = int(cfg.get('start', 10))
+        h1 = int(cfg.get('end', 22))
+    except (TypeError, ValueError):
+        h0, h1 = 10, 22
+    return max(0, min(23, h0)), max(1, min(24, h1))
+
+
+def inv_window_ok():
+    h0, h1 = inv_window()
+    h = datetime.now(timezone(timedelta(hours=3))).hour
+    return h0 <= h < h1
 
 
 def group_services(cat):
@@ -958,7 +997,7 @@ def remind24_list(now):
 
 def invite_candidates(today_ds=None):
     """Клиенты, которым пора предложить повторную запись:
-    прошло CAT_INV_DAYS дней после последнего выполненного визита
+    прошло inv_days(cat) дней после последнего выполненного визита
     в категории, будущей записи этой категории нет, не ЧС,
     есть Telegram и по этому визиту ещё не приглашали."""
     today = today_ds or bc.now_ds()
@@ -972,9 +1011,7 @@ def invite_candidates(today_ds=None):
             if a.get('clientId') != cid or a.get('status') != 'done':
                 continue
             svc = find_service(a.get('serviceId'))
-            cat = cat_of(svc) if svc else ''
-            if cat not in CAT_INV_DAYS:
-                continue
+            cat = (cat_of(svc) if svc else '') or 'other'
             if cat not in last_by_cat or (a.get('date') or '') > last_by_cat[cat]:
                 last_by_cat[cat] = a.get('date') or ''
         future_cats = set()
@@ -983,16 +1020,15 @@ def invite_candidates(today_ds=None):
                 continue
             if (a.get('date') or '') >= today:
                 svc = find_service(a.get('serviceId'))
-                cat = cat_of(svc) if svc else ''
-                if cat in CAT_INV_DAYS:
-                    future_cats.add(cat)
+                cat = (cat_of(svc) if svc else '') or 'other'
+                future_cats.add(cat)
         inv = cl.get('inv') or {}
         for cat, last in sorted(last_by_cat.items()):
             try:
                 days = (bc.parse_ds(today) - bc.parse_ds(last)).days
             except (ValueError, TypeError):
                 continue
-            if days < CAT_INV_DAYS[cat] or cat in future_cats:
+            if days < inv_days(cat) or cat in future_cats:
                 continue
             if inv.get(cat) and inv[cat] >= last:
                 continue
@@ -1001,10 +1037,10 @@ def invite_candidates(today_ds=None):
 
 
 def invite_text(cl, cat, bal):
-    return ('%s, давно не виделись! 👋 Пора обновить %s ✨\n'
-            'На балансе у Вас бонусы: %s — применим при записи.\n'
-            'Записаться можно онлайн 👇'
-            % (cl.get('name') or 'Здравствуйте', CAT_INV_TEXT.get(cat, 'услуги'), bc.fmt_money(bal)))
+    txt = inv_text(cat)
+    return (txt.replace('{имя}', cl.get('name') or 'Здравствуйте')
+               .replace('{услуга}', CAT_INV_TEXT.get(cat, 'услуги'))
+               .replace('{бонус}', bc.fmt_money(bal)))
 
 
 async def send_invite(cl, cat, days):
@@ -1025,9 +1061,10 @@ async def send_invite(cl, cat, days):
 async def invites_loop():
     while True:
         try:
-            await refresh()
-            for cl, cat, days, last in invite_candidates():
-                await send_invite(cl, cat, days)
+            if inv_window_ok():
+                await refresh()
+                for cl, cat, days, last in invite_candidates():
+                    await send_invite(cl, cat, days)
         except Exception as e:
             log.warning('invites: %s', e)
             await notify_fail('invites', e)
@@ -1673,8 +1710,8 @@ async def _chain_invite(st, ctx):
     """Возвращение клиентов: давний визит попадает в кандидатов на приглашение."""
     cl = _st_client(st, ST_CHAT_C, 'Анна Тестовая')
     cat = _st_first_service(st)[0] or 'brows'
-    if cat not in CAT_INV_DAYS:
-        cat = next((c for c in cats_present() if c in CAT_INV_DAYS), 'brows')
+    if cat not in CAT_INV_TEXT:
+        cat = next((c for c in cats_present() if c in CAT_INV_TEXT), 'other')
     _, svc = _st_first_service(st)
     a = {'id': 'st-i1', 'date': bc.shift_ds(bc.now_ds(), -60), 'start': '10:00', 'dur': 30,
          'serviceId': svc['id'] if svc else 'x', 'price': 1000, 'status': 'done', 'note': '',
@@ -1684,7 +1721,7 @@ async def _chain_invite(st, ctx):
     found = [x for x in invite_candidates() if x[0].get('id') == cl['id'] and x[1] == cat]
     if not found:
         return False, 'давний клиент не попадает в кандидатов на приглашение'
-    return True, 'кандидат найден: %s, прошло %d дн. (норма %d)' % (cat, found[0][2], CAT_INV_DAYS.get(cat, 0))
+    return True, 'кандидат найден: %s, прошло %d дн. (норма %d)' % (cat, found[0][2], inv_days(cat))
 
 
 async def _chain_support(st, ctx):
@@ -1991,7 +2028,8 @@ async def h_check(m: Message):
                         bc.STATUS_LABELS.get(a.get('status') or '', '?'),
                         'отправлено' if a.get('remind1d') else 'не отправлено'))
     lines.append('')
-    lines.append('🔁 Приглашения (брови/мужское — 1 мес, ресницы — 2 мес):')
+    h0, h1 = inv_window()
+    lines.append('🔁 Приглашения — интервалы в панели; отправка с %d:00 до %d:00 МСК:' % (h0, h1))
     cands = invite_candidates(today)
     if not cands:
         lines.append('— кандидатов нет')
@@ -2000,7 +2038,7 @@ async def h_check(m: Message):
         stb = bc.bonus_state(STATE['appointments'], STATE['settings'], cl)
         lines.append('• %s — %s: прошло %d дн. (норма %d) — ПОРА · бонусы %s'
                      % ((cl.get('name') or '?'), CAT_INV_TEXT.get(cat, cat), days,
-                        CAT_INV_DAYS[cat], bc.fmt_money(stb['bal'])))
+                        inv_days(cat), bc.fmt_money(stb['bal'])))
         btns.append([InlineKeyboardButton(
             text='🚀 Отправить: %s · %s' % (cl.get('name') or '?', CAT_INV_TEXT.get(cat, cat)),
             callback_data='try:%s:%s' % (cl.get('id'), cat))])
