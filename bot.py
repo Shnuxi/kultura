@@ -144,7 +144,7 @@ def mini_sign_init(tg_id, bad=False):
     sig = hmac.new(secret, dcs.encode(), hashlib.sha256).hexdigest()
     if bad:
         sig = '0' * 64
-    return dcs + '&hash=' + sig
+    return '&'.join(pairs) + '&hash=' + sig
 
 
 async def mini_test_cleanup():
