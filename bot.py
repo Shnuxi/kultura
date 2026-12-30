@@ -14,6 +14,7 @@ import base64
 import copy
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
@@ -294,6 +295,12 @@ def svc_price_of(s):
     return s.get('dur') or 30
 
 
+def he(s):
+    """SECURITY 30.12: экранирование пользовательских полей в HTML-сообщениях.
+    Бот шлёт всё с parse_mode='HTML'; имя с '<' роняло доставку уведомлений."""
+    return html.escape(str(s or ''), quote=False)
+
+
 async def send_admin(text, reply_markup=None):
     if ADMIN_CHAT_ID:
         try:
@@ -564,7 +571,7 @@ async def h_any_contact(m: Message, state: FSMContext):
     if not ph:
         await m.answer('Не похоже на телефон. Попробуйте ещё раз 👇', reply_markup=contact_kb())
         return
-    name = (ct.first_name or m.from_user.first_name or '').strip()[:60]
+    name = re.sub(r'[<>&"]', '', (ct.first_name or m.from_user.first_name or '')).strip()[:60]
     cl = find_client_by_tg(m.chat.id)
     if cl:
         upd = False
@@ -667,8 +674,8 @@ async def h_tech(m: Message, state: FSMContext):
     label = ('Чат №%d' % ticket_num(ticket)) if ticket else ''
     head = ('🛟 %s · запрос от клиента' % label) if label else '🛟 Вопрос от клиента'
     body = ('%s\nИмя: %s\nТелефон: %s\nTelegram: %s (id %s)\n\n%s'
-            % (head, (cl or {}).get('name') or m.from_user.full_name, (cl or {}).get('phone') or '—',
-               uname, m.chat.id, text))
+            % (head, he((cl or {}).get('name') or m.from_user.full_name), he((cl or {}).get('phone') or '—'),
+               uname, m.chat.id, he(text)))
     body += '\n(новый чат)' if created else '\n(продолжение чата)'
     if SUPPORT_CHAT_ID:
         try:
@@ -761,7 +768,7 @@ async def set_status(c, appt_id, status, word):
     if status == 'canceled':
         KNOWN_STATUS[appt['id']] = 'canceled'
         await send_admin('Клиент отменил запись: %s, %s %s%s'
-                         % (appt.get('date'), appt.get('start'), (svc or {}).get('name') or '',
+                         % (appt.get('date'), appt.get('start'), he((svc or {}).get('name') or ''),
                             ' · 💸 бонусы вернутся клиенту' if (appt.get('bonusSpent') or 0) > 0 else ''))
 
 
@@ -852,7 +859,7 @@ async def cb_pay_method(c: CallbackQuery):
         return
     cl = find_client(a.get('clientId'))
     svc = find_service(a.get('serviceId'))
-    who = '%s, %s — %s, %s' % ((cl or {}).get('name') or '?', (svc or {}).get('name') or '?',
+    who = '%s, %s — %s, %s' % (he((cl or {}).get('name') or '?'), he((svc or {}).get('name') or '?'),
                                bc.fmt_day(a.get('date') or ''), a.get('start') or '')
     price = max(int(a.get('price') or 0) - int(a.get('bonusSpent') or 0), 0)
     m_txt = PAY_METHODS_TXT.get(method, method)
@@ -1111,7 +1118,7 @@ def invite_candidates(today_ds=None):
 
 def invite_text(cl, cat, bal):
     txt = inv_text(cat)
-    return (txt.replace('{имя}', cl.get('name') or 'Здравствуйте')
+    return (txt.replace('{имя}', he(cl.get('name') or 'Здравствуйте'))
                .replace('{услуга}', CAT_INV_TEXT.get(cat, 'услуги'))
                .replace('{бонус}', bc.fmt_money(bal)))
 
@@ -2358,7 +2365,7 @@ async def h_check(m: Message):
         cl = find_client(a.get('clientId'))
         svc = find_service(a.get('serviceId'))
         lines.append('• %s · %s — %s — %s — подтверждение: %s'
-                     % ((cl or {}).get('name') or '?', a.get('start'), (svc or {}).get('name') or '?',
+                     % (he((cl or {}).get('name') or '?'), a.get('start'), he((svc or {}).get('name') or '?'),
                         bc.STATUS_LABELS.get(a.get('status') or '', '?'),
                         'отправлено' if a.get('remind1d') else 'не отправлено'))
     lines.append('')
@@ -2371,7 +2378,7 @@ async def h_check(m: Message):
     for cl, cat, days, last in cands[:15]:
         stb = bc.bonus_state(STATE['appointments'], STATE['settings'], cl)
         lines.append('• %s — %s: прошло %d дн. (норма %d) — ПОРА · бонусы %s'
-                     % ((cl.get('name') or '?'), CAT_INV_TEXT.get(cat, cat), days,
+                     % (he(cl.get('name') or '?'), CAT_INV_TEXT.get(cat, cat), days,
                         inv_days(cat), bc.fmt_money(stb['bal'])))
         btns.append([InlineKeyboardButton(
             text='🚀 Отправить: %s · %s' % (cl.get('name') or '?', CAT_INV_TEXT.get(cat, cat)),
@@ -2405,7 +2412,7 @@ async def cb_try(c: CallbackQuery):
                 except (ValueError, TypeError):
                     pass
     ok = await send_invite(cl, cat, days)
-    await c.message.answer('✅ Отправлено: %s (%s)' % (cl.get('name') or '?', CAT_INV_TEXT.get(cat, cat))
+    await c.message.answer('✅ Отправлено: %s (%s)' % (he(cl.get('name') or '?'), CAT_INV_TEXT.get(cat, cat))
                            if ok else '❌ Не доставлено — смотри логи.')
 
 
@@ -2419,10 +2426,10 @@ async def announce_appt(a, missed=False):
     tag = {'bot': 'бот', 'miniapp': 'апп'}.get(a.get('source') or '', 'панель')
     await send_admin('📝 %s (%s): %s, %s — %s, %s %s, %s%s'
                      % ('Догоняющая запись' if missed else 'Новая запись', tag,
-                        (cl or {}).get('name') or '?', (cl or {}).get('phone') or '?',
-                        (svc or {}).get('name') or '?', bc.fmt_day(a.get('date') or ''),
+                        he((cl or {}).get('name') or '?'), he((cl or {}).get('phone') or '?'),
+                        he((svc or {}).get('name') or '?'), bc.fmt_day(a.get('date') or ''),
                         a.get('start') or '', bc.fmt_money(a.get('price') or 0),
-                        (' · ' + a['note']) if a.get('note') else ''))
+                        (' · ' + he(a['note'])) if a.get('note') else ''))
 
 
 async def mark_notified(a):
@@ -2474,7 +2481,7 @@ async def fb_apply(a, val):
     await send_admin('%s Отзыв: %s — %s, %s, %s'
                      % ('👍' if val == 'good' else '👎',
                         'понравилось' if val == 'good' else 'не очень',
-                        (cl or {}).get('name') or '?', (svc or {}).get('name') or '?',
+                        he((cl or {}).get('name') or '?'), he((svc or {}).get('name') or '?'),
                         bc.fmt_day(a.get('date') or '')))
 
 
@@ -2524,7 +2531,7 @@ async def pay_review_request(a):
     price = max(int(a.get('price') or 0) - int(a.get('bonusSpent') or 0), 0)
     try:
         await send_admin(PAY_Q_TXT
-                         % ((cl or {}).get('name') or '?', (svc or {}).get('name') or '?',
+                         % (he((cl or {}).get('name') or '?'), he((svc or {}).get('name') or '?'),
                             bc.fmt_day(a.get('date') or ''), a.get('start') or '',
                             bc.fmt_money(price)),
                          reply_markup=kb([
@@ -2580,7 +2587,7 @@ async def fb_review_request(a, lead=None):
     cl = find_client(a.get('clientId'))
     svc = find_service(a.get('serviceId'))
     if lead is None:
-        lead = FB_Q_TXT % ((cl or {}).get('name') or '?', (svc or {}).get('name') or '?',
+        lead = FB_Q_TXT % (he((cl or {}).get('name') or '?'), he((svc or {}).get('name') or '?'),
                            bc.fmt_day(a.get('date') or ''), a.get('start') or '')
     try:
         await send_admin(lead,
@@ -2607,7 +2614,7 @@ async def fb_review_accept(a, chat):
         log.warning('не удалось отметить выполнение записи: %s', ue)
     cl = find_client(a.get('clientId'))
     svc = find_service(a.get('serviceId'))
-    who = '%s, %s — %s, %s' % ((cl or {}).get('name') or '?', (svc or {}).get('name') or '?',
+    who = '%s, %s — %s, %s' % (he((cl or {}).get('name') or '?'), he((svc or {}).get('name') or '?'),
                                bc.fmt_day(a.get('date') or ''), a.get('start') or '')
     if a.get('tg'):
         await maybe_feedback(a)
@@ -2680,8 +2687,8 @@ async def payment_announce(a, prev, now, target=None):
     ('cash'/'transfer'/'promo'/'cert'/'mixed'/''), payment_amount (int, деньги), payment_note."""
     cl = find_client(a.get('clientId'))
     svc = find_service(a.get('serviceId'))
-    who = '%s, %s — %s, %s' % (a.get('payName') or (cl or {}).get('name') or '?',
-                               a.get('payService') or (svc or {}).get('name') or '?',
+    who = '%s, %s — %s, %s' % (he(a.get('payName') or (cl or {}).get('name') or '?'),
+                               he(a.get('payService') or (svc or {}).get('name') or '?'),
                                bc.fmt_day(a.get('date') or ''), a.get('start') or '')
     async def out(txt):
         if target is None:
@@ -2703,7 +2710,7 @@ async def payment_announce(a, prev, now, target=None):
     if now[2]:
         line += ', %s' % bc.fmt_money(int(now[2]))
     if now[3]:
-        line += '\n📝 %s' % now[3]
+        line += '\n📝 %s' % he(now[3])
     await out(line)
     await log_event('bot', 'payment', 'оплата отмечена: %s %s: %s %s'
                     % (a.get('date'), a.get('start'), st_txt, method))
@@ -2737,7 +2744,7 @@ async def watch_pass(first=False):
             svc = next((s for s in STATE['services'] if s.get('id') == a.get('serviceId')), None)
             await send_admin('❌ Запись отменена (панель): %s, %s — %s'
                              % (bc.fmt_day(a.get('date') or ''), a.get('start') or '',
-                                (svc or {}).get('name') or '?'))
+                                he((svc or {}).get('name') or '?')))
         pay_now = (a.get('payment_status') or '', a.get('payment_method') or '',
                    int(a.get('payment_amount') or 0), a.get('payment_note') or '')
         prev_pay = KNOWN_PAY.get(aid)
@@ -2863,7 +2870,7 @@ async def reminders_loop():
                     svc = find_service(a.get('serviceId'))
                     try:
                         await bot.send_message(a['tg'], '🔔 Через пару часов — <b>%s</b> (%s). До встречи!'
-                                               % ((svc or {}).get('name') or 'запись', st))
+                                               % (he((svc or {}).get('name') or 'запись'), st))
                         a['remind2h'] = True
                         await sb_upsert_one('appointments', a)
                         await log_event('bot', 'reminder2h', 'напоминание 2ч: %s %s' % (a.get('date'), a.get('start')))
@@ -2877,7 +2884,7 @@ async def reminders_loop():
                 try:
                     await bot.send_message(a['tg'],
                                            '⏰ %s — <b>%s</b>.\nПодтвердите, что время Вам подходит 👇'
-                                           % (when, (svc or {}).get('name') or 'запись'),
+                                           % (when, he((svc or {}).get('name') or 'запись')),
                                            reply_markup=kb([[InlineKeyboardButton(text='✅ Подтверждаю', callback_data='ok:' + a['id']),
                                                              InlineKeyboardButton(text='🚫 Не смогу', callback_data='no:' + a['id'])]]))
                     a['remind1d'] = True
@@ -2997,7 +3004,7 @@ async def cmd_tickets(m: Message):
     lines = ['🛟 Открытые чаты:']
     for t in open_t:
         cl = find_client_by_tg(t.get('client_id'))
-        lines.append('№%d — %s, tg id %s, открыт %s' % (ticket_num(t), (cl or {}).get('name') or 'клиент', t.get('client_id'), t.get('created_at') or '?'))
+        lines.append('№%d — %s, tg id %s, открыт %s' % (ticket_num(t), he((cl or {}).get('name') or 'клиент'), t.get('client_id'), t.get('created_at') or '?'))
     lines.append('Закрыть: /done [номер] — без номера закроет последний активный.')
     await m.answer('\n'.join(lines))
 
@@ -3076,7 +3083,7 @@ async def cmd_remindnow(m: Message):
     def row(a, mark):
         cl = find_client(a.get('clientId'))
         svc = find_service(a.get('serviceId'))
-        return '%s %s · %s — %s %s' % (mark, (cl or {}).get('name') or '?', (svc or {}).get('name') or '?',
+        return '%s %s · %s — %s %s' % (mark, he((cl or {}).get('name') or '?'), he((svc or {}).get('name') or '?'),
                                        a.get('date'), a.get('start'))
     lines = ['🔔 Предпросмотр напоминаний (без отправки):', '']
     if d24:
@@ -3170,7 +3177,7 @@ async def h_ticket_chat(m: Message):
     SUPPORT_LAST['time'] = time.time()
     cl = find_client_by_tg(m.chat.id)
     body = ('🛟 Чат №%d · клиент пишет\nИмя: %s\nTelegram: id %s\n\n%s'
-            % (ticket_num(t), (cl or {}).get('name') or 'клиент', m.chat.id, text))
+            % (ticket_num(t), he((cl or {}).get('name') or 'клиент'), m.chat.id, he(text)))
     if SUPPORT_CHAT_ID:
         try:
             await bot.send_message(SUPPORT_CHAT_ID, body)
