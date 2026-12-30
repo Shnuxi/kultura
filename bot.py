@@ -942,11 +942,11 @@ async def h_payamount(m: Message, state: FSMContext):
 
 @dp.message(Command('fbtest', ignore_case=True))
 async def cmd_fbtest(m: Message):
-    """П.3-докрутка: настоящая отправка цепочки отзыва, но весь поток — в чат поддержки.
+    """П.3-докрутка: настоящая отправка цепочки отзыва, весь поток — в чат вызвавшего команды.
     Данные тестовые, базу не трогаем; тексты и кнопки — как в настоящей цепочке."""
     if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
         return
-    to = SUPPORT_CHAT_ID or m.chat.id
+    to = m.chat.id
     txt = ('🧪 Тест цепочки отзыва (данные тестовые):\n\n'
            + FB_Q_TXT % ('Тест-клиент', 'Оформление бровей', bc.now_ds(), '17:00'))
     try:
@@ -954,17 +954,15 @@ async def cmd_fbtest(m: Message):
                                reply_markup=kb([[InlineKeyboardButton(text='📨 Отправить отзыв', callback_data='tbr:yes'),
                                                  InlineKeyboardButton(text='🚫 Не отправлять', callback_data='tbr:no')]]))
         await log_event('bot', 'fbtest', 'запущен тест цепочки отзыва')
-        if m.chat.id != to:
-            await m.answer('🧪 Тест запущен — весь поток пришёл в чат поддержки.')
     except Exception as e:
         await m.answer('(тест) Не получилось отправить: %s' % e)
 
 
 @dp.callback_query(F.data == 'tbr:yes')
 async def cb_tbr_yes(c: CallbackQuery):
-    """Тест: этап 2 — настоящий опрос, но в чат поддержки."""
+    """Тест: этап 2 — настоящий опрос, в чат вызвавшего."""
     await c.answer()
-    to = SUPPORT_CHAT_ID or c.from_user.id
+    to = c.message.chat.id
     try:
         await c.message.edit_reply_markup(reply_markup=None)
     except Exception:
@@ -974,16 +972,16 @@ async def cb_tbr_yes(c: CallbackQuery):
                                reply_markup=kb([[InlineKeyboardButton(text='👍 Понравилось', callback_data='tb:good'),
                                                  InlineKeyboardButton(text='👎 Не очень', callback_data='tb:bad')]]))
         await bot.send_message(to, '(тест) В настоящем режиме этот опрос уходит клиенту, ответ сохранится в базе.')
-        await log_event('bot', 'fbtest', 'этап 2: опрос доставлен в чат поддержки')
+        await log_event('bot', 'fbtest', 'этап 2: опрос доставлен в чат вызвавшего')
     except Exception as e:
         await bot.send_message(to, '(тест) Не получилось: %s' % e)
 
 
 @dp.callback_query(F.data == 'tbr:no')
 async def cb_tbr_no(c: CallbackQuery, state: FSMContext):
-    """Тест: этап 2 — настоящий запрос причины, но в чат поддержки (причина не сохраняется)."""
+    """Тест: этап 2 — настоящий запрос причины, в чат вызвавшего (причина не сохраняется)."""
     await c.answer()
-    to = SUPPORT_CHAT_ID or c.from_user.id
+    to = c.message.chat.id
     try:
         await c.message.edit_reply_markup(reply_markup=None)
     except Exception:
@@ -992,7 +990,7 @@ async def cb_tbr_no(c: CallbackQuery, state: FSMContext):
     FBREASON[c.from_user.id] = 'TEST'
     try:
         await bot.send_message(to, FB_DECLINE_TXT)
-        await log_event('bot', 'fbtest', 'этап 2: запрос причины доставлен в чат поддержки')
+        await log_event('bot', 'fbtest', 'этап 2: запрос причины доставлен в чат вызвавшего')
     except Exception as e:
         await bot.send_message(to, '(тест) Не получилось: %s' % e)
 
@@ -1008,9 +1006,9 @@ async def cb_tb_bad(c: CallbackQuery):
 
 
 async def _cb_tbr_fb(c: CallbackQuery, val: str):
-    """Тест: настоящий ответ на 👍/👎, но в чат поддержки."""
+    """Тест: настоящий ответ на 👍/👎, в чат вызвавшего."""
     await c.answer()
-    to = SUPPORT_CHAT_ID or c.from_user.id
+    to = c.message.chat.id
     try:
         await c.message.edit_reply_markup(reply_markup=None)
     except Exception:
@@ -1021,11 +1019,11 @@ async def _cb_tbr_fb(c: CallbackQuery, val: str):
 
 @dp.message(Command('paytest', ignore_case=True))
 async def cmd_paytest(m: Message):
-    """П.7-докрутка: настоящая отправка уведомления об оплате, но весь поток — в чат поддержки.
+    """П.7-докрутка: настоящая отправка уведомления об оплате, весь поток — в чат вызвавшего команды.
     Данные тестовые, базу не трогаем; формат — как в настоящем уведомлении."""
     if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
         return
-    to = SUPPORT_CHAT_ID or m.chat.id
+    to = m.chat.id
     a = {'id': 'TESTPAY', 'date': bc.now_ds(), 'start': '17:00',
          'payName': 'Тест-клиент', 'payService': 'Оформление бровей'}
     try:
@@ -1034,8 +1032,6 @@ async def cmd_paytest(m: Message):
         await payment_announce(a, ('paid', 'cash', 1000, ''), ('', '', 0, ''), to)
         await bot.send_message(to, '(тест) В настоящем режиме уведомления приходят, когда ты отмечаешь оплату у записи в панели — в течение минуты.')
         await log_event('bot', 'paytest', 'запущен тест цепочки оплаты')
-        if m.chat.id != to:
-            await m.answer('🧪 Тест запущен — весь поток пришёл в чат поддержки.')
     except Exception as e:
         await m.answer('(тест) Не получилось отправить: %s' % e)
 
@@ -1044,7 +1040,7 @@ async def cmd_paytest(m: Message):
 async def cmd_mtest(m: Message):
     # Живой E2E мини-аппа: RPC создают тестовую запись, проверяют подтверждение,
     # защиту бонусов, отмену и профиль, затем чистят следы.
-    if m.from_user.id != ADMIN_CHAT_ID:
+    if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
         return
     await m.answer('🧪 Запускаю живой E2E мини-аппа (создаёт и удаляет тестовую запись)...')
     try:
@@ -2335,20 +2331,18 @@ async def cmd_diag(m: Message):
     else:
         lines.append('9️⃣ Мини-апп (живой E2E): ❔ ещё не запускалась (крутится в самопроверке раз в %d мин)'
                      % (SELFTEST_INTERVAL // 60))
-    lines.append('6️⃣ Админ: id %s (отчёт продублирован в поддержку)' % ADMIN_CHAT_ID)
+    lines.append('6️⃣ Админ: id %s (уведомления о сбоях)' % ADMIN_CHAT_ID)
     now_msk = datetime.now(timezone(timedelta(hours=3)))
     lines.append('🕐 Время бота: %s МСК' % now_msk.strftime('%H:%M:%S, %d.%m.%Y'))
     lines.append('')
     lines.append('✅ Всё работает.' if ok_all else '❌ Есть проблемы — смотри строки с ❌ выше.')
     report = '\n'.join(lines)
     await m.answer(report)
-    if SUPPORT_CHAT_ID and SUPPORT_CHAT_ID != ADMIN_CHAT_ID and m.chat.id != SUPPORT_CHAT_ID:
-        await send_support(report)
 
 
 @dp.message(Command('check'))
 async def h_check(m: Message):
-    if m.chat.id != ADMIN_CHAT_ID:
+    if m.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
         return
     await refresh()
     today = bc.now_ds()
@@ -2390,8 +2384,8 @@ async def h_check(m: Message):
 
 @dp.callback_query(F.data.startswith('try:'))
 async def cb_try(c: CallbackQuery):
-    if c.from_user.id != ADMIN_CHAT_ID:
-        await c.answer('Только для администратора')
+    if c.from_user.id not in (ADMIN_CHAT_ID, SUPPORT_CHAT_ID):
+        await c.answer('Только для команды')
         return
     await c.answer()
     _, cid, cat = c.data.split(':', 2)
@@ -3026,8 +3020,8 @@ MANUAL_TXT = (
     '• /diag — база, пинги, фоновые задачи, поддержка. Ожидание: все секции ✅\n'
     '• /selftest — самопроверка всех цепочек бота. Ожидание: ✅ у всех\n'
     '• /testfail — живая проверка «🚨 Сбой бота»: обход записей уронится настоящей ошибкой, уведомление придёт в течение минуты\n\n'
-    '• /fbtest — тест цепочки отзыва: настоящая отправка, но в чат поддержки\n\n'
-    '• /paytest — тест уведомления об оплате: настоящий формат, но в чат поддержки\n\n'
+    '• /fbtest — тест цепочки отзыва: настоящая отправка в твой чат\n\n'
+    '• /paytest — тест уведомления об оплате: настоящий формат, в твой чат\n\n'
     '• /mtest — живой E2E мини-аппа: около 25 проверок — вход, подделка подписи, каталог,\n'
     '  отказы (прошлое/нерабочий день/мусорное время/чужая услуга), цена по расчёту бота,\n'
     '  двойная запись, подтверждение, бонусы, отмена, профиль, страница на Pages\n\n'
@@ -3115,8 +3109,8 @@ async def cmd_helpsup(m: Message):
                    '/testfail — живая проверка «🚨 Сбой бота»: настоящая ошибка в обходе записей, уведомление в течение минуты\n'
                    '/mtest — живой E2E мини-аппа: реальный прогон RPC (запись → подтверждение → бонусы → отмена → чистка)\n\n'
                    '/bonus — правила бонусной программы (клиентская команда)\n\n'
-                   '/fbtest — тест цепочки отзыва: настоящая отправка, но в чат поддержки\n\n'
-                   '/paytest — тест уведомления об оплате: настоящий формат, но в чат поддержки\n\n'
+                   '/fbtest — тест цепочки отзыва: настоящая отправка в твой чат\n\n'
+                   '/paytest — тест уведомления об оплате: настоящий формат, в твой чат\n\n'
                    'Ответ клиенту: напиши обычным текстом в этом чате — уйдёт в его открытый чат поддержки.\n\n'
                    'Если бот сломается — здесь появится «🚨 Сбой бота» с деталями.')
 
@@ -3232,8 +3226,8 @@ async def setup_commands():
         BotCommand(command='manual', description='Ручные проверки по шагам'),
         BotCommand(command='remindnow', description='Напоминания: предпросмотр'),
         BotCommand(command='testfail', description='Тест «Сбой бота»'),
-        BotCommand(command='fbtest', description='Тест отзыва (в поддержку)'),
-        BotCommand(command='paytest', description='Тест оплаты (в поддержку)'),
+        BotCommand(command='fbtest', description='Тест отзыва (в твой чат)'),
+        BotCommand(command='paytest', description='Тест оплаты (в твой чат)'),
         BotCommand(command='mtest', description='Живой E2E мини-аппа'),
     ]
     try:
