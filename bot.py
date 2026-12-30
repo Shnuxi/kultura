@@ -1946,8 +1946,9 @@ async def _chain_miniapp_real(st, ctx):
     stt = b.get('settings') or {}
     step('услуги в каталоге', len(svcs) > 0, 'услуг: %d' % len(svcs))
     step('настройки содержат рабочие дни', bool(stt.get('days')), 'нет поля days')
-    step('клиент по тестовому tg не закреплён', (b.get('client') or None) is None,
-         'найден чужой клиент по тестовому tg')
+    c_tt = b.get('client') or None
+    step('клиент по тестовому tg не закреплён', c_tt is None,
+         'в каталоге закреплён клиент: %r' % (c_tt,) if c_tt else '')
     if not (b.get('ok') and svcs):
         return await bail()
 
@@ -1970,7 +1971,7 @@ async def _chain_miniapp_real(st, ctx):
         step('негативные проверки mini_book', False, '%s: %s' % (type(e).__name__, e))
 
     # нерабочий день: ближайший из 20 дней не из рабочих
-    wd = set(bc.working_days(rs_st, 20))
+    wd = set(bc.working_days(rs_st, 21))
     off = None
     for k in range(1, 21):
         ds_ = bc.shift_ds(bc.now_ds(), k)
@@ -2042,7 +2043,7 @@ async def _chain_miniapp_real(st, ctx):
                 step('цена совпадает с расчётом бота (база → тихие часы)',
                      int(book.get('price') or -1) == expect,
                      'RPC %s, ожидалось %s' % (book.get('price'), expect))
-                step('несуществующий промокод не даёт скидки', int(book.get('promo_pct') or -1) == 0,
+                step('несуществующий промокод не даёт скидки', int(book.get('promo_pct') or 0) == 0,
                      'promo_pct=%r' % (book.get('promo_pct'),))
                 rows = await sb_get_where('appointments', 'id=eq.%s' % aid)
                 a0 = (rows[0] or {}).get('data') if rows else None
@@ -2107,7 +2108,7 @@ async def _chain_miniapp_real(st, ctx):
         c0 = (rows[0] or {}).get('data') if rows else None
         step('профиль записался в базу (имя и телефон)',
              bool(c0) and c0.get('name') == MINI_TEST_NAME and c0.get('phone') == MINI_TEST_PHONE,
-             'в базе: %r' % ((c0 or {}).get('name'), (c0 or {}).get('phone')))
+             'в базе: name=%r phone=%r' % ((c0 or {}).get('name'), (c0 or {}).get('phone')))
     except Exception as e:
         step('сохранение профиля (mini_profile_save)', False, '%s: %s' % (type(e).__name__, e))
 
