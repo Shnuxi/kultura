@@ -132,7 +132,9 @@ def sb_json_filter(field, val):
 
 
 def mini_sign_init(tg_id, bad=False):
-    # initData, подписанная по правилам Telegram, — для живого E2E мини-аппа.
+    # initData, подписанная по правилам Telegram — для живого E2E мини-аппа.
+    # С 01.01.2027 Telegram подписывает hash по data_check_string из ДЕКОДИРОВАННЫХ
+    # значений всех полей (матрица mini_diag_auth это установила на реальных initData).
     import urllib.parse as _up
     user = {'id': tg_id, 'first_name': 'Тест', 'last_name': 'Мини-апп', 'username': 'selftest_mini'}
     auth = int(time.time())
@@ -140,7 +142,11 @@ def mini_sign_init(tg_id, bad=False):
         'auth_date=%d' % auth,
         'user=' + _up.quote(json.dumps(user, ensure_ascii=False, separators=(',', ':'))),
     ]
-    dcs = chr(10).join(sorted(pairs))
+    pairs_dec = [
+        'auth_date=%d' % auth,
+        'user=' + json.dumps(user, ensure_ascii=False, separators=(',', ':')),
+    ]
+    dcs = chr(10).join(sorted(pairs_dec))
     secret = hmac.new(b'WebAppData', (BOT_TOKEN or '').encode(), hashlib.sha256).digest()
     sig = hmac.new(secret, dcs.encode(), hashlib.sha256).hexdigest()
     if bad:
