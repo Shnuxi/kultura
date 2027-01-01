@@ -1894,11 +1894,28 @@ async def _chain_manual(st, ctx):
         globals()['ADMIN_CHAT_ID'] = old_admin
 
 async def _chain_mini_diag(st, ctx):
-    """Мини-апп: диагностика входа (mini_diag_auth) — чтобы auth-сбои было видно
-    в самопроверке, а не только на экране клиента. Проверяет: RPC живёт,
-    валидная подпись → sig_ok=true и user_id совпадает, плохая подпись → sig_ok=false."""
+    """Мини-апп: диагностика входа (mini_diag_auth + токен) — чтобы auth-сбои было видно
+    в самопроверке, а не только на экране клиента. Проверяет: RPC живёт, матрица вариантов
+    подписи ловит валидную и не ловит плохую; токен в mini_secrets — тот же, что в env, и живой (getMe)."""
     if not KULTURA_KEY:
         return True, 'пропущено — живая RPC (нужен KULTURA_KEY)'
+    # токен базы: тот же, что env, и Telegram его признаёт (getMe)
+    try:
+        rows = await sb_get_where('mini_secrets', 'id=eq.1&select=bot_token')
+        db_token = ((rows or [{}])[0] or {}).get('bot_token') or ''
+    except Exception as e:
+        return False, 'mini_secrets недоступна: %s: %s' % (type(e).__name__, str(e)[:90])
+    if not db_token:
+        return False, 'токен в mini_secrets пуст — Telegram подпись никогда не совпадёт'
+    if db_token != BOT_TOKEN:
+        return False, 'токен mini_secrets != env BOT_TOKEN — синхронизируй (Telegram подписывает env-токеном)'
+    try:
+        async with HTTP.get('https://api.telegram.org/bot%s/getMe' % db_token) as r:
+            tok_ok = r.status == 200
+            if not tok_ok:
+                return False, 'getMe -> %s: токен в mini_secrets инвалид (перевыпущен?) — обнови mini_secrets' % r.status
+    except Exception as e:
+        return False, 'getMe недоступен: %s: %s' % (type(e).__name__, str(e)[:90])
     try:
         r1 = await sb_rpc('mini_diag_auth', {'p_init': mini_sign_init(MINI_TEST_TG)})
     except Exception as e:
@@ -1909,13 +1926,17 @@ async def _chain_mini_diag(st, ctx):
         return False, 'user_id не совпал: %r' % r1.get('user_id')
     if not r1.get('sig_ok'):
         return False, 'валидная подпись помечена как плохая — проверь mini_check_init/токен'
+    if not (r1.get('matches') or []):
+        return False, 'матрица не нашла совпадение для валидной подписи'
     try:
         r2 = await sb_rpc('mini_diag_auth', {'p_init': mini_sign_init(MINI_TEST_TG, bad=True)})
     except Exception:
         r2 = None
     if not isinstance(r2, dict) or not r2.get('ok') or r2.get('sig_ok') is not False:
         return False, 'плохая подпись не детектируется (sig_ok должен быть false)'
-    return True, 'диагностика входа: RPC жив, валидная подпись ✓, плохая ловится'
+    if r2.get('matches'):
+        return False, 'матрица нашла совпадение для ПЛОХОЙ подписи — утечка?'
+    return True, 'диагностика входа: RPC жив, токен ок (getMe), валидная подпись ✓, плохая ловится'
 
 
 async def _chain_miniapp_real(st, ctx):
