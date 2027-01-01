@@ -393,7 +393,10 @@ async function boot() {
   }
   try {
     const b = await rpc('mini_bootstrap', { p_init: INIT });
-    if (!b.ok) throw new Error(b.error === 'auth' ? 'Не удалось подтвердить вход. Откройте мини-приложение заново из меню бота.' : (b.error || 'Не удалось загрузить данные.'));
+    if (!b.ok) {
+      if (b.error === 'auth') { var ex = new Error('Не удалось подтвердить вход. Откройте мини-приложение заново из меню бота.'); ex.auth = true; throw ex; }
+      throw new Error(b.error || 'Не удалось загрузить данные.');
+    }
     ST = {
       today: b.today, now_min: b.now_min || 0,
       client: b.client ? { id: b.client.id, name: b.client.data.name || '', phone: b.client.data.phone || '', bday: b.client.data.bday || '', bonusAdjust: b.client.data.bonusAdjust || [] } : null,
@@ -403,9 +406,57 @@ async function boot() {
     };
     render();
   } catch (e) {
+    if (e && e.auth) {
+      APP.innerHTML = '<div class="card"><h2>Не удалось подтвердить вход</h2>' +
+        '<div class="sub">Откройте мини-приложение заново из меню бота (кнопка «🌐 Запись»). Ниже — диагностика, что именно не сошлось.</div>' +
+        '<div class="sub" id="authDiag">Собираем диагностику…</div>' +
+        '<button class="btn" data-act="copydiag">Скопировать отчёт</button>' +
+        '<button class="btn" data-act="boot" style="margin-top:8px">Попробовать снова</button></div>';
+      runAuthDiag();
+      return;
+    }
     APP.innerHTML = '<div class="card"><h2>Не получилось загрузиться</h2><div class="sub">' + esc(e.message) +
       '</div><button class="btn" data-act="boot">Попробовать снова</button></div>';
   }
+}
+
+// ---------- диагностика входа (auth) ----------
+// Показывает мастеру, что именно не сошлось (поля, возраст, подпись по серверу),
+// но не сами значения initData — они не светятся.
+var DIAG_TEXT = '';
+function authDiagLocal() {
+  var out = { 'источник': 'клиент', 'длина initData': (INIT || '').length, 'поля': [] };
+  var seen = {};
+  (INIT || '').split('&').forEach(function (p) {
+    var k = p.split('=')[0];
+    if (k && !seen[k]) { seen[k] = 1; out['поля'].push(k); }
+  });
+  var m = (INIT || '').match(/auth_date=(\d+)/);
+  if (m) out['возраст подписи (мин)'] = Math.round((Date.now() / 1000 - parseInt(m[1], 10)) / 60);
+  return out;
+}
+function fmtDiag(d) {
+  var lines = [];
+  for (var k in d) {
+    if (!d.hasOwnProperty(k)) continue;
+    var v = d[k];
+    lines.push(k + ': ' + (typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v)));
+  }
+  return lines.join('\n');
+}
+async function runAuthDiag() {
+  var local = authDiagLocal();
+  var box = document.getElementById('authDiag');
+  DIAG_TEXT = '— Клиент —\n' + fmtDiag(local);
+  var d2 = null;
+  try {
+    d2 = await rpc('mini_diag_auth', { p_init: INIT });
+  } catch (e) {
+    d2 = { 'сервер': 'недоступна: ' + String(e.message).slice(0, 60) };
+  }
+  if (d2 && d2.ok) { var c = {}; for (var k in d2) { if (d2.hasOwnProperty(k) && k !== 'ok') c[k] = d2[k]; } d2 = c; }
+  if (d2) DIAG_TEXT += '\n— Сервер —\n' + fmtDiag(d2);
+  if (box) box.textContent = DIAG_TEXT;
 }
 
 // ---------- рендер ----------
@@ -932,6 +983,14 @@ document.addEventListener('click', function (ev) {
   const act = t.dataset.act || '';
   if (isBusy()) return;
   if (act === 'boot') { boot(); return; }
+  if (act === 'copydiag') {
+    var b2 = t;
+    var old = b2.textContent;
+    var done = function () { b2.textContent = 'Скопировано ✓'; setTimeout(function () { b2.textContent = old; }, 1500); };
+    if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(DIAG_TEXT).then(done, function () { alert(DIAG_TEXT); }); }
+    else alert(DIAG_TEXT);
+    return;
+  }
   if (act === 'home') { TAB = 'home'; FLOW.cat = null; FLOW.svc = null; FLOW.day = null; FLOW.time = null; FLOW.chip = null; FLOW.promo = ''; FLOW.last_id = null; setTab('home'); return; }
   if (act === 'go-serv') { return setTab('serv'); }
   if (act === 'route') {

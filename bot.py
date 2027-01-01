@@ -1893,6 +1893,31 @@ async def _chain_manual(st, ctx):
     finally:
         globals()['ADMIN_CHAT_ID'] = old_admin
 
+async def _chain_mini_diag(st, ctx):
+    """Мини-апп: диагностика входа (mini_diag_auth) — чтобы auth-сбои было видно
+    в самопроверке, а не только на экране клиента. Проверяет: RPC живёт,
+    валидная подпись → sig_ok=true и user_id совпадает, плохая подпись → sig_ok=false."""
+    if not KULTURA_KEY:
+        return True, 'пропущено — живая RPC (нужен KULTURA_KEY)'
+    try:
+        r1 = await sb_rpc('mini_diag_auth', {'p_init': mini_sign_init(MINI_TEST_TG)})
+    except Exception as e:
+        return False, 'mini_diag_auth недоступна: %s: %s' % (type(e).__name__, str(e)[:90])
+    if not isinstance(r1, dict) or not r1.get('ok'):
+        return False, 'mini_diag_auth не вернула ok: %s' % str(r1)[:120]
+    if r1.get('user_id') != MINI_TEST_TG:
+        return False, 'user_id не совпал: %r' % r1.get('user_id')
+    if not r1.get('sig_ok'):
+        return False, 'валидная подпись помечена как плохая — проверь mini_check_init/токен'
+    try:
+        r2 = await sb_rpc('mini_diag_auth', {'p_init': mini_sign_init(MINI_TEST_TG, bad=True)})
+    except Exception:
+        r2 = None
+    if not isinstance(r2, dict) or not r2.get('ok') or r2.get('sig_ok') is not False:
+        return False, 'плохая подпись не детектируется (sig_ok должен быть false)'
+    return True, 'диагностика входа: RPC жив, валидная подпись ✓, плохая ловится'
+
+
 async def _chain_miniapp_real(st, ctx):
     # Мини-апп: живой E2E по RPC — максимальный набор проверок:
     # вход по подписи initData (+ подделка и пустая строка), каталог и настройки,
@@ -2162,6 +2187,7 @@ SELFTEST_CHAINS = [
     ('Отзыв после визита', _chain_feedback),
     ('Оплата из панели', _chain_payment),
     ('Ручные команды', _chain_manual),
+    ('Мини-апп: диагностика входа', _chain_mini_diag),
     ('Мини-апп: живой E2E', _chain_miniapp_real),
 ]
 
