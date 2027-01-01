@@ -341,6 +341,13 @@ async def notify_fail(source, err, force=False):
     await send_support(txt)
 
 
+@dp.errors()
+async def on_unhandled_error(event, exception: Exception):
+    """Любое падение обработчика сообщения: «Сбой бота» в чат и журнал — без ручного
+    просмотра логов Render. Спам не идёт: одинаковый сбой — не чаще раза в 10 минут."""
+    await notify_fail('handler', exception)
+
+
 # ---------------- чаты поддержки ----------------
 
 async def tickets_rows():
@@ -2830,6 +2837,7 @@ async def auto_done_loop():
             await auto_done_pass()
         except Exception as e:
             log.warning('auto-done: %s', e)
+            await notify_fail('auto-done', e)
         await asyncio.sleep(300)
 
 
