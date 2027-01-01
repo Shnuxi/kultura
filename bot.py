@@ -332,7 +332,7 @@ def alert_due(key):
 
 
 async def notify_fail(source, err, force=False):
-    """Критический сбой: уведомление админу и в поддержку. force=True — ручная проверка без кулдауна."""
+    """Критический сбой: уведомление и мастеру, и в поддержку. force=True — ручная проверка без кулдауна."""
     if not force and not alert_due('%s:%s' % (source, type(err).__name__)):
         return
     txt = '🚨 Сбой бота [%s]: %s: %s' % (source, type(err).__name__, err)
