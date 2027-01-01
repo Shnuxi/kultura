@@ -1787,13 +1787,13 @@ async def _chain_payment(st, ctx):
 
 
 async def _chain_invite(st, ctx):
-    """Возвращение клиентов: давний визит попадает в кандидатов на приглашение."""
+    """Возвращение клиентов: давний визит попадает в кандидатов на приглашение.
+    Категория и дата визита берутся так же, как их считает invite_candidates:
+    тогда цепочка работает при любых услугах и любых настроенных нормах."""
     cl = _st_client(st, ST_CHAT_C, 'Анна Тестовая')
-    cat = _st_first_service(st)[0] or 'brows'
-    if cat not in CAT_INV_TEXT:
-        cat = next((c for c in cats_present() if c in CAT_INV_TEXT), 'other')
     _, svc = _st_first_service(st)
-    a = {'id': 'st-i1', 'date': bc.shift_ds(bc.now_ds(), -60), 'start': '10:00', 'dur': 30,
+    cat = (cat_of(svc) if svc else '') or 'other'
+    a = {'id': 'st-i1', 'date': bc.shift_ds(bc.now_ds(), -(inv_days(cat) + 5)), 'start': '10:00', 'dur': 30,
          'serviceId': svc['id'] if svc else 'x', 'price': 1000, 'status': 'done', 'note': '',
          'clientId': cl['id'], 'bonusEarned': 0, 'bonusSpent': 0, 'source': 'bot',
          'tg': ST_CHAT_B, 'remind2h': False, 'notified': True}
@@ -1801,7 +1801,7 @@ async def _chain_invite(st, ctx):
     found = [x for x in invite_candidates() if x[0].get('id') == cl['id'] and x[1] == cat]
     if not found:
         return False, 'давний клиент не попадает в кандидатов на приглашение'
-    return True, 'кандидат найден: %s, прошло %d дн. (норма %d)' % (cat, found[0][2], inv_days(cat))
+    return True, 'кандидат найден: %s, прошло %d дн. (норма %d)' % (CAT_INV_TEXT.get(cat, cat), found[0][2], inv_days(cat))
 
 
 async def _chain_support(st, ctx):
@@ -2794,6 +2794,7 @@ async def auto_done_pass():
         end_dt = None
         try:
             end_dt = datetime.strptime(ds + ' ' + (a.get('start') or '00:00'), '%Y-%m-%d %H:%M') \
+                     .replace(tzinfo=bc.MOSCOW) \
                      + timedelta(minutes=int(a.get('dur') or 0))
         except Exception:
             pass
